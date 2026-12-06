@@ -1,0 +1,2 @@
+import{c as e,n as t}from"./C8Wk9xWz.js";var n=e(t(),1),r=(0,n.createContext)(void 0),i=r.Provider;function a(e){let{steamid:t,children:r}=e,a=(0,n.useMemo)(()=>({useActiveAccount:()=>!t||t==`0`?``:t}),[t]);return(0,n.createElement)(i,{value:a},r)}function o(){let e=(0,n.useContext)(r);if(!e)throw Error(`called useActiveAccount outside of ActiveAccountProvider`);return e.useActiveAccount()}export{o as n,a as t};
+//# sourceMappingURL=BmdjyNBM.js.map

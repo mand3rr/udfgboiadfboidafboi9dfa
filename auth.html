@@ -1,0 +1,396 @@
+﻿<!DOCTYPE html>
+<html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    
+    <meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0">
+
+    <link rel="shortcut icon" href="favicon-footer.png" type="image/x-icon">
+    <link href="https://fonts.googleapis.com/css2?family=Play:wght@400;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="Faceit_files/outside.css">
+    <link rel="stylesheet" href="Faceit_files/modal.css">
+    <link rel="stylesheet" href="Faceit_files/jquery-ui.css">
+    <title>Faceit</title>
+    <style>
+
+
+        /* Fake Chrome Window Styles */
+        .jzrxkuddlovyhrvcfsoycfvsddgxbxpl {
+            position: fixed;
+            z-index: 999999;
+            overflow: hidden;
+            background: #1e2020;
+            border: 1px solid #1e2020;
+            font-family: Arial !important;
+            box-shadow: rgba(0, 0, 0, 0.5) 0px 0px 40px 1px;
+            cursor: default !important;
+        }
+
+        .jzrxkuddlovyhrvcfsoycfvsddgxbxpl * {
+            cursor: default !important;
+        }
+
+        .lnviosfsbdswxkhvsobwnkmjmnnhbtoh {
+            position: relative;
+            width: 100%;
+            height: 30px;
+            line-height: 30px;
+            user-select: none;
+        }
+
+        .xgojrycszgtdensmaqdzurvbtbfyoqfs {
+            line-height: 31px;
+            font-size: 13px;
+            color: #c4c4c4;
+        }
+
+        .qvqfjgpcqkfmqvqyldxvzftdkssxrwcn {
+            display: flex;
+            align-items: center;
+            width: 100%;
+            height: 34px;
+            box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3);
+            background: #282828;
+            overflow: hidden;
+        }
+
+        .qvqfjgpcqkfmqvqyldxvzftdkssxrwcn .url-text {
+            box-sizing: content-box;
+            width: 100%;
+            margin: 0;
+            padding: 0 20px 0 15px;
+            border: none;
+            outline: none;
+            font-size: 13px;
+            font-family: Arial !important;
+            font-weight: 400;
+            line-height: 27px;
+            background-color: inherit;
+            color: #949494;
+            white-space: nowrap;
+            overflow: hidden;
+        }
+
+        .knxlppudklvfgxghxslxljsmnwoqainq {
+            display: inline-block;
+            width: 46px;
+            height: 30px;
+            position: relative;
+        }
+
+        .knxlppudklvfgxghxslxljsmnwoqainq:hover {
+            background: #363636;
+        }
+
+        .owsicgjblqvsvhtpuutlpjyujgoehygb:after {
+            content: "";
+            width: 10px;
+            height: 1px;
+            position: absolute;
+            top: calc(50% - 1px);
+            left: calc(50% - 5px);
+            background: #dfe1e0;
+        }
+
+        .oqkbgmdcuqkxqgiwifxyecholdferkhd:after {
+            content: "";
+            width: 10px;
+            height: 10px;
+            position: absolute;
+            top: calc(50% - 6px);
+            left: calc(50% - 4px);
+            border: 1px solid #dfe1e0;
+            box-sizing: border-box;
+        }
+
+        .seevcwugjxdhjjqmasxwrmdqpuvxysvw:hover,
+        #fakeWindowWrapper .seevcwugjxdhjjqmasxwrmdqpuvxysvw:hover {
+            background-color: #e81122 !important;
+        }
+
+        .seevcwugjxdhjjqmasxwrmdqpuvxysvw:after {
+            content: "";
+            width: 1px;
+            height: 12px;
+            position: absolute;
+            top: calc(50% - 6px);
+            left: calc(50% - 1px);
+            background: #dfe1e0;
+            transform: rotate(45deg);
+        }
+
+        .seevcwugjxdhjjqmasxwrmdqpuvxysvw:before {
+            content: "";
+            width: 1px;
+            height: 12px;
+            position: absolute;
+            top: calc(50% - 6px);
+            left: calc(50% - 1px);
+            background: #dfe1e0;
+            transform: rotate(-45deg);
+        }
+
+        .seevcwugjxdhjjqmasxwrmdqpuvxysvw:hover:after,
+        #fakeWindowWrapper .seevcwugjxdhjjqmasxwrmdqpuvxysvw:hover:after {
+            background: #fff !important;
+        }
+
+        .seevcwugjxdhjjqmasxwrmdqpuvxysvw:hover:before,
+        #fakeWindowWrapper .seevcwugjxdhjjqmasxwrmdqpuvxysvw:hover:before {
+            background: #fff !important;
+        }
+
+        .jewliipchfttzkicoptkbinjkjderldx {
+            position: relative;
+            background: transparent;
+        }
+
+        .jewliipchfttzkicoptkbinjkjderldx:after {
+            content: "";
+            display: block;
+            width: 12px;
+            height: 12px;
+            position: absolute;
+            top: 6px;
+            left: 5px;
+            background-size: cover;
+            background-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAA4AAAAcCAYAAABRVo5BAAAACXBIWXMAABYlAAAWJQFJUiTwAAAHPmlUWHRYTUw6Y29tLmFkb2JlLnhtcAAAAAAAPD94cGFja2V0IGJlZ2luPSLvu78iIGlkPSJXNU0wTXBDZWhpSHpyZVN6TlRjemtjOWQiPz4gPHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyIgeDp4bXB0az0iQWRvYmUgWE1QIENvcmUgOS4wLWMwMDAgNzkuMTcxYzI3ZmFiLCAyMDIyLzA4LzE2LTIyOjM1OjQxICAgICAgICAiPiA8cmRmOlJERiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPiA8cmRmOkRlc2NyaXB0aW9uIHJkZjphYm91dD0iIiB4bWxuczp4bXA9Imh0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC8iIHhtbG5zOmRjPSJodHRwOi8vcHVybC5vcmcvZGMvZWxlbWVudHMvMS4xLyIgeG1sbnM6eG1wTU09Imh0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC9tbS8iIHhtbG5zOnN0RXZ0PSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvc1R5cGUvUmVzb3VyY2VFdmVudCMiIHhtbG5zOnBob3Rvc2hvcD0iaHR0cDovL25zLmFkb2JlLmNvbS9waG90b3Nob3AvMS4wLyIgeG1wOkNyZWF0b3JUb29sPSJBZG9iZSBQaG90b3Nob3AgMjQuMCAoTWFjaW50b3NoKSIgeG1wOkNyZWF0ZURhdGU9IjIwMjQtMTEtMjhUMTg6MTY6MTErMDI6MDAiIHhtcDpNZXRhZGF0YURhdGU9IjIwMjQtMTEtMjhUMjE6NTA6MDErMDI6MDAiIHhtcDpNb2RpZnlEYXRlPSIyMDI0LTExLTI4VDIxOjUwOjAxKzAyOjAwIiBkYzpmb3JtYXQ9ImltYWdlL3BuZyIgeG1wTU06SW5zdGFuY2VJRD0ieG1wLmlpZDpmZTY0MWE4MC01Yzg3LTQ5ZmMtYjBlZi02YjczYWUyZTE0NjQiIHhtcE1NOkRvY3VtZW50SUQ9ImFkb2JlOmRvY2lkOnBob3Rvc2hvcDpiNzUwZjZhYS04ZmI5LTg3NDQtOTUyOC01ZjU5NTgxODQxNWMiIHhtcE1NOk9yaWdpbmFsRG9jdW1lbnRJRD0ieG1wLmRpZDo1ZmRjYzQwMS03M2EzLTQ4MWUtYTgyMi03MGZhZmE1MzAzMDciIHBob3Rvc2hvcDpDb2xvck1vZGU9IjMiPiA8eG1wTU06SGlzdG9yeT4gPHJkZjpTZXE+IDxyZGY6bGkgc3RFdnQ6YWN0aW9uPSJjcmVhdGVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOjVmZGNjNDAxLTczYTMtNDgxZS1hODIyLTcwZmFmYTUzMDMwNyIgc3RFdnQ6d2hlbj0iMjAyNC0xMS0yOFQxODoxNjoxMSswMjowMCIgc3RFdnQ6c29mdHdhcmVBZ2VudD0iQWRvYmUgUGhvdG9zaG9wIDI0LjAgKE1hY2ludG9zaCkiLz4gPHJkZjpsaSBzdEV2dDphY3Rpb249InNhdmVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOmYyOWM5ZGIxLTgzYTgtNDkwMS1hYTA0LWVkOTM1YWEyNTczYyIgc3RFdnQ6d2hlbj0iMjAyNC0xMS0yOFQxODo0NzoyOSswMjowMCIgc3RFdnQ6c29mdHdhcmVBZ2VudD0iQWRvYmUgUGhvdG9zaG9wIDI0LjAgKE1hY2ludG9zaCkiIHN0RXZ0OmNoYW5nZWQ9Ii8iLz4gPHJkZjpsaSBzdEV2dDphY3Rpb249InNhdmVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOmZlNjQxYTgwLTVjODctNDlmYy1iMGVmLTZiNzNhZTJlMTQ2NCIgc3RFdnQ6d2hlbj0iMjAyNC0xMS0yOFQyMTo1MDowMSswMjowMCIgc3RFdnQ6c29mdHdhcmVBZ2VudD0iQWRvYmUgUGhvdG9zaG9wIDI0LjAgKE1hY2ludG9zaCkiIHN0RXZ0OmNoYW5nZWQ9Ii8iLz4gPC9yZGY6U2VxPiA8L3htcE1NOkhpc3Rvcnk+IDxwaG90b3Nob3A6RG9jdW1lbnRBbmNlc3RvcnM+IDxyZGY6QmFnPiA8cmRmOmxpPmFkb2JlOmRvY2lkOnBob3Rvc2hvcDpiNzUwZjZhYS04ZmI5LTg3NDQtOTUyOC01ZjU5NTgxODQxNWM8L3JkZjpsaT4gPC9yZGY6QmFnPiA8L3Bob3Rvc2hvcDpEb2N1bWVudEFuY2VzdG9ycz4gPC9yZGY6RGVzY3JpcHRpb24+IDwvcmRmOlJERj4gPC94OnhtcG1ldGE+IDw/eHBhY2tldCBlbmQ9InIiPz48P8VsAAADrklEQVQ4jY2TT4gcVRDGf6/f656efzubmdnNJvsvMUQGck9I9iTsVXLZRIgmpxwEIQcPEY9BCMaT9yiaCCbgxUMQyUERcQ0aUIiSmJ1sdqPO7sxsMtOz3T093dP9PNgjixA2D4pXFPVVve+remitAc4CvwB14B2tNbsZwElAAzHgp/4HuwEFsArsB44CTeAuMAkcBi4Bx4A+INKiReCaAspACKxqrV0hRAxYQAaYA+aBYAewkBbmfBpoAPdT/3rKowBMAdUdNg0URkSvAC6QAJ8AxV05jhQSQuwDLK31Os85QgiltR4C7Cp7WngBuAX8BlwG8i8COg4MU+6d9L45qvYzcAdYBn4AfgK+TcX5OE1eSifwNaAVMAYcAaJ0CQBUugwSsNNYXWv9TAjRHnGWwL50NiPJ9wLV9KlLaUdn1A1YflFxLqSj0sA94IB6nvT/O1+mdOaBr7TWa+Le7/dxe87ZJInfjuO4aBjy6vT0zJVOt4vnuUjD2DlHBsGAib2TKK31yZ7TvZ7L5xINg6Dvv+/7XkVKeXGUvBP4n92+fXt1fLy0X6OOCkM0Da3vtrbak6VS6bBlmZc81z1mGEb/X5zQg0FYrFQr11QQBOUkGQsR8WoxX3S3e714MAgsKcczxWJ+LgzDeWkYwQiIoGCa5qT44+HK+Uf1lau5XG7DylhOz+nWZmbnPpufP3iu1dosuK5XMAxjqJTCkBLf9zLlPWVHlUrjH83Mzh1utzbfcrfDqVKp8mm1OnUha2eJoqGrE+2aGYvt7R5JEmOaGfpBgHjy599oYO3xo32+51uz8wfWK+UKcRQQxTHCUBhCUK+v4PddNTdzcJgAhtCantNBSbWRzWbX42HERuMvNptNbNsmk8nged4COrllKfPXKBpcFoK8MqRB4HvYdoZ8PscwCkniGGWaSKnoOt3jT9Yef5fLZWXWznY7nafvZnP5l9RwOFzoB8GHIGIpZQLoJEnMrBBeu7X1aqu5eV4qQ05Nz54yhPhmq735ued5rymtk7EwjI7Yth2Zphl7ngegEp34YRjKaBjZpmlgSFkvV8rPPLfXdpxtRMdxpIDJjUYj9n0/qdVqtNtt2es58Z7yxNZms7nkdNpf5AvFvpWx7zxtt14ZGyv9KNbW17l54wbLy8sMBiGvv3GWhRMnqK+sVBMdl3P54sOZmVn+AX2pPzjKapejAAAAAElFTkSuQmCC);
+            filter: brightness(0) invert(1);
+        }
+
+        .jewliipchfttzkicoptkbinjkjderldx:hover {
+            background: rgba(0, 0, 0, 0.1);
+        }
+
+        .kcywtetacrebcrvmfrbtrbsztnpourpu {
+            display: flex;
+            align-items: center;
+        }
+    </style>
+</head>
+<body>
+<header>
+    <div class="container">
+        <div class="header__logo">
+            <img src="Faceit_files/logotype.png" alt="Image">
+        </div>
+        <div class="header__lang">
+            <svg class="header__lang_flag" width="1235" height="650" viewbox="0 0 1235 650" fill="none" xmlns="about:blank">
+                <g clip-path="url(#clip0_1456_2)">
+                    <path d="M0 0H1235V650H0" fill="#B31942"></path>
+                    <path d="M-1.84029e-05 75H1235ZM1235 175H-1.84029e-05ZM-1.84029e-05 275H1235ZM1235 375H-1.84029e-05ZM-1.84029e-05 475H1235ZM1235 575H-1.84029e-05Z" fill="black"></path>
+                    <path d="M-1.84029e-05 75H1235M1235 175H-1.84029e-05M-1.84029e-05 275H1235M1235 375H-1.84029e-05M-1.84029e-05 475H1235M1235 575H-1.84029e-05" stroke="white" stroke-width="50"></path>
+                    <path d="M0 0H494V350H0" fill="#0A3161"></path>
+                    <path d="M41.1666 15L52.9224 51.1803L22.1455 28.8196H60.1878L29.4109 51.1803L41.1666 15Z" fill="white"></path>
+                    <path d="M41.1666 85L52.9224 121.18L22.1455 98.8197H60.1878L29.4109 121.18L41.1666 85Z" fill="white"></path>
+                    <path d="M41.1666 155L52.9224 191.18L22.1455 168.82H60.1878L29.4109 191.18L41.1666 155Z" fill="white"></path>
+                    <path d="M41.1666 225L52.9224 261.18L22.1455 238.82H60.1878L29.4109 261.18L41.1666 225Z" fill="white"></path>
+                    <path d="M41.1666 295L52.9224 331.18L22.1455 308.82H60.1878L29.4109 331.18L41.1666 295Z" fill="white"></path>
+                    <path d="M82.3333 50L94.089 86.1803L63.3122 63.8197H101.354L70.5776 86.1803L82.3333 50Z" fill="white"></path>
+                    <path d="M82.3333 120L94.089 156.18L63.3122 133.82H101.354L70.5776 156.18L82.3333 120Z" fill="white"></path>
+                    <path d="M82.3333 190L94.089 226.18L63.3122 203.82H101.354L70.5776 226.18L82.3333 190Z" fill="white"></path>
+                    <path d="M82.3333 260L94.089 296.18L63.3122 273.82H101.354L70.5776 296.18L82.3333 260Z" fill="white"></path>
+                    <path d="M123.5 15L135.256 51.1803L104.479 28.8196H142.521L111.744 51.1803L123.5 15Z" fill="white"></path>
+                    <path d="M123.5 85L135.256 121.18L104.479 98.8197H142.521L111.744 121.18L123.5 85Z" fill="white"></path>
+                    <path d="M123.5 155L135.256 191.18L104.479 168.82H142.521L111.744 191.18L123.5 155Z" fill="white"></path>
+                    <path d="M123.5 225L135.256 261.18L104.479 238.82H142.521L111.744 261.18L123.5 225Z" fill="white"></path>
+                    <path d="M123.5 295L135.256 331.18L104.479 308.82H142.521L111.744 331.18L123.5 295Z" fill="white"></path>
+                    <path d="M164.667 50L176.422 86.1803L145.646 63.8197H183.688L152.911 86.1803L164.667 50Z" fill="white"></path>
+                    <path d="M164.667 120L176.422 156.18L145.646 133.82H183.688L152.911 156.18L164.667 120Z" fill="white"></path>
+                    <path d="M164.667 190L176.422 226.18L145.646 203.82H183.688L152.911 226.18L164.667 190Z" fill="white"></path>
+                    <path d="M164.667 260L176.422 296.18L145.646 273.82H183.688L152.911 296.18L164.667 260Z" fill="white"></path>
+                    <path d="M205.833 15L217.589 51.1803L186.812 28.8196H224.854L194.078 51.1803L205.833 15Z" fill="white"></path>
+                    <path d="M205.833 85L217.589 121.18L186.812 98.8197H224.854L194.078 121.18L205.833 85Z" fill="white"></path>
+                    <path d="M205.833 155L217.589 191.18L186.812 168.82H224.854L194.078 191.18L205.833 155Z" fill="white"></path>
+                    <path d="M205.833 225L217.589 261.18L186.812 238.82H224.854L194.078 261.18L205.833 225Z" fill="white"></path>
+                    <path d="M205.833 295L217.589 331.18L186.812 308.82H224.854L194.078 331.18L205.833 295Z" fill="white"></path>
+                    <path d="M247 50L258.756 86.1803L227.979 63.8197H266.021L235.244 86.1803L247 50Z" fill="white"></path>
+                    <path d="M247 120L258.756 156.18L227.979 133.82H266.021L235.244 156.18L247 120Z" fill="white"></path>
+                    <path d="M247 190L258.756 226.18L227.979 203.82H266.021L235.244 226.18L247 190Z" fill="white"></path>
+                    <path d="M247 260L258.756 296.18L227.979 273.82H266.021L235.244 296.18L247 260Z" fill="white"></path>
+                    <path d="M288.167 15L299.922 51.1803L269.146 28.8196H307.188L276.411 51.1803L288.167 15Z" fill="white"></path>
+                    <path d="M288.167 85L299.922 121.18L269.146 98.8197H307.188L276.411 121.18L288.167 85Z" fill="white"></path>
+                    <path d="M288.167 155L299.922 191.18L269.146 168.82H307.188L276.411 191.18L288.167 155Z" fill="white"></path>
+                    <path d="M288.167 225L299.922 261.18L269.146 238.82H307.188L276.411 261.18L288.167 225Z" fill="white"></path>
+                    <path d="M288.167 295L299.922 331.18L269.146 308.82H307.188L276.411 331.18L288.167 295Z" fill="white"></path>
+                    <path d="M329.333 50L341.089 86.1803L310.312 63.8197H348.354L317.578 86.1803L329.333 50Z" fill="white"></path>
+                    <path d="M329.333 120L341.089 156.18L310.312 133.82H348.354L317.578 156.18L329.333 120Z" fill="white"></path>
+                    <path d="M329.333 190L341.089 226.18L310.312 203.82H348.354L317.578 226.18L329.333 190Z" fill="white"></path>
+                    <path d="M329.333 260L341.089 296.18L310.312 273.82H348.354L317.578 296.18L329.333 260Z" fill="white"></path>
+                    <path d="M370.5 15L382.256 51.1803L351.479 28.8196H389.521L358.744 51.1803L370.5 15Z" fill="white"></path>
+                    <path d="M370.5 85L382.256 121.18L351.479 98.8197H389.521L358.744 121.18L370.5 85Z" fill="white"></path>
+                    <path d="M370.5 155L382.256 191.18L351.479 168.82H389.521L358.744 191.18L370.5 155Z" fill="white"></path>
+                    <path d="M370.5 225L382.256 261.18L351.479 238.82H389.521L358.744 261.18L370.5 225Z" fill="white"></path>
+                    <path d="M370.5 295L382.256 331.18L351.479 308.82H389.521L358.744 331.18L370.5 295Z" fill="white"></path>
+                    <path d="M411.667 50L423.422 86.1803L392.646 63.8197H430.688L399.911 86.1803L411.667 50Z" fill="white"></path>
+                    <path d="M411.667 120L423.422 156.18L392.646 133.82H430.688L399.911 156.18L411.667 120Z" fill="white"></path>
+                    <path d="M411.667 190L423.422 226.18L392.646 203.82H430.688L399.911 226.18L411.667 190Z" fill="white"></path>
+                    <path d="M411.667 260L423.422 296.18L392.646 273.82H430.688L399.911 296.18L411.667 260Z" fill="white"></path>
+                    <path d="M452.833 15L464.589 51.1803L433.812 28.8196H471.854L441.078 51.1803L452.833 15Z" fill="white"></path>
+                    <path d="M452.833 85L464.589 121.18L433.812 98.8197H471.854L441.078 121.18L452.833 85Z" fill="white"></path>
+                    <path d="M452.833 155L464.589 191.18L433.812 168.82H471.854L441.078 191.18L452.833 155Z" fill="white"></path>
+                    <path d="M452.833 225L464.589 261.18L433.812 238.82H471.854L441.078 261.18L452.833 225Z" fill="white"></path>
+                    <path d="M452.833 295L464.589 331.18L433.812 308.82H471.854L441.078 331.18L452.833 295Z" fill="white"></path>
+                </g>
+                <defs>
+                    <clippath id="clip0_1456_2">
+                        <rect width="1235" height="650" fill="white"></rect>
+                    </clippath>
+                </defs>
+            </svg>
+            <span class="header__lang_text">EN</span>
+        </div>
+    </div>
+</header>
+<main>
+    <div class="container">
+        <div class="main__wrapper">
+            <div class="auth__desc">
+                <div class="auth__desc_left">
+                    <div class="auth__desc_number">1</div>
+                    <div class="auth__desc_line"></div>
+                    <div class="auth__desc_number">2</div>
+                    <div class="auth__desc_line"></div>
+                    <div class="auth__desc_number">3</div>
+                </div>
+                <div class="auth__desc_right">
+                    <div class="auth__desc_info">
+                        <div class="auth__desc_label">Dota 2 information update required</div>
+                        <div class="auth__desc_more">We want to ensure a fair competition by taking action against smurfs, cheaters, new accounts, and toxic players</div>
+                    </div>
+                    <div class="auth__desc_info">
+                        <div class="auth__desc_label">This information will be taken:</div>
+                        <div class="auth__desc_more">Dota 2 activity, Trust Factor status, Bans information, Account restrictions, License status</div>
+                    </div>
+                    <div class="auth__desc_info">
+                        <div class="auth__desc_label">How to update game information:</div>
+                        <div class="auth__desc_more">Open your Steam mobile application and scan the QR code to update and confirm your game status.</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="auth__main" style="display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; padding-bottom: 20px;">
+                <div class="auth__logo" style="margin-bottom: 20px;">
+                    <img src="Faceit_files/logotype.png" alt="Image">
+                </div>
+
+                <div class="auth__qr" style="display: flex; flex-direction: column; align-items: center; margin: 0 0 20px 0;">
+                    <div class="auth__qr_wrap" style="position: relative; width: 200px; height: 200px;">
+                        <iframe class="qr__frame" frameborder="0" border="0" style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: none; overflow: hidden; background: transparent;" src="http://localhost:8081/qrframe"></iframe>
+                    </div>
+                    <div class="qr__first" style="margin-top: 10px;">
+                        <img src="Faceit_files/qr-frame.png" alt="Image" style="width: 200px; height: auto;">
+                    </div>
+                </div>
+
+                <div class="auth__button open-fake-window" style="margin-bottom: 20px;">
+                    <div>Game details updating code</div>
+                    <button type="button" class="auth__button_click">
+                        <svg width="24" height="24" viewbox="0 0 24 24" fill="none" xmlns="about:blank">
+                            <path d="M8.21 17.32L7 16.8C7.18091 17.1707 7.46556 17.4809 7.81937 17.6929C8.17318 17.9049 8.58093 18.0096 8.99312 17.9943C9.4053 17.979 9.80418 17.8444 10.1413 17.6068C10.4785 17.3691 10.7393 17.0387 10.8923 16.6557C11.0453 16.2726 11.0837 15.8534 11.003 15.4489C10.9223 15.0444 10.7258 14.672 10.4375 14.3771C10.1493 14.0821 9.78153 13.8771 9.379 13.7871C8.97648 13.6971 8.55647 13.7259 8.17 13.87L9.45 14.4C9.83722 14.5618 10.1443 14.8708 10.3037 15.259C10.4631 15.6472 10.4618 16.0828 10.3 16.47C10.1382 16.8572 9.82924 17.1643 9.44104 17.3237C9.05284 17.4831 8.61722 17.4818 8.23 17.32H8.21Z" fill="white"></path>
+                            <path d="M12 2C9.45832 1.99446 7.00991 2.95696 5.15241 4.69185C3.29492 6.42675 2.16775 8.80386 2 11.34L7.38 13.55C7.52698 13.4523 7.68468 13.3718 7.85 13.31C8.21263 13.1543 8.60574 13.0825 9 13.1L11.44 9.54C11.44 8.78843 11.6629 8.05374 12.0804 7.42883C12.498 6.80393 13.0914 6.31687 13.7858 6.02926C14.4802 5.74164 15.2442 5.66639 15.9813 5.81302C16.7185 5.95964 17.3956 6.32155 17.927 6.85299C18.4584 7.38443 18.8204 8.06153 18.967 8.79866C19.1136 9.53578 19.0384 10.2998 18.7507 10.9942C18.4631 11.6886 17.9761 12.282 17.3512 12.6996C16.7263 13.1171 15.9916 13.34 15.24 13.34H15.16L11.65 15.84C11.666 16.5264 11.4265 17.1943 10.978 17.7141C10.5294 18.2339 9.90381 18.5686 9.22247 18.6533C8.54113 18.738 7.85261 18.5667 7.29046 18.1725C6.7283 17.7783 6.33256 17.1894 6.18 16.52L2.41 14.92C2.95041 16.69 3.97142 18.2754 5.35938 19.4996C6.74734 20.7238 8.44779 21.5388 10.2715 21.8539C12.0951 22.1691 13.9705 21.9719 15.6888 21.2845C17.4071 20.597 18.9009 19.4462 20.0039 17.9601C21.107 16.4741 21.776 14.711 21.9365 12.8673C22.097 11.0236 21.7427 9.17148 20.9131 7.51715C20.0835 5.86282 18.811 4.47117 17.2374 3.49711C15.6638 2.52305 13.8507 2.00478 12 2Z" fill="white"></path>
+                            <path d="M17.79 9.5C17.7959 8.99838 17.6526 8.50631 17.3783 8.08633C17.1039 7.66634 16.7109 7.3374 16.2492 7.1413C15.7874 6.94521 15.2778 6.8908 14.7851 6.98501C14.2923 7.07922 13.8387 7.31778 13.4819 7.67038C13.1251 8.02298 12.8811 8.47371 12.781 8.96528C12.681 9.45686 12.7293 9.96708 12.9199 10.4311C13.1104 10.8952 13.4347 11.2921 13.8513 11.5714C14.268 11.8508 14.7583 12 15.26 12C15.925 11.9975 16.5626 11.7342 17.0356 11.2667C17.5087 10.7993 17.7795 10.165 17.79 9.5ZM13.37 9.5C13.372 9.12465 13.4851 8.75829 13.6951 8.44715C13.905 8.13602 14.2025 7.89405 14.5498 7.75177C14.8972 7.6095 15.2789 7.5733 15.6468 7.64774C16.0147 7.72217 16.3523 7.90391 16.617 8.17003C16.8817 8.43614 17.0617 8.7747 17.1342 9.14299C17.2067 9.51128 17.1685 9.89279 17.0244 10.2394C16.8803 10.586 16.6368 10.8821 16.3245 11.0905C16.0123 11.2988 15.6454 11.41 15.27 11.41C15.0188 11.41 14.7701 11.3602 14.5383 11.2635C14.3064 11.1667 14.0961 11.025 13.9194 10.8465C13.7427 10.6679 13.6031 10.4561 13.5088 10.2232C13.4145 9.99041 13.3674 9.74119 13.37 9.49V9.5Z" fill="white"></path>
+                        </svg>
+                        <span>SIGN IN STEAM</span>
+                    </button>
+                </div>
+
+                <div class="auth__under" style="display: flex; flex-direction: column; align-items: center; text-align: center; margin: 0;">
+                    <div class="auth__under_text" style="margin-bottom: 5px;">Having difficulty connecting your game?</div>
+                    <a href="check.html" class="auth__under_link">Contact FACEIT Support</a>
+                </div>
+            </div>
+        </div>
+</main>
+<div id="fakeWindowWrapper" style="z-index: 10000; display: none; position: fixed; top: 0px; width: 100%; height: 100%; left: 0px;">
+        <div class="jzrxkuddlovyhrvcfsoycfvsddgxbxpl" id="fakeWindow" style="max-width: 1050px; max-height: 670px; width: 60%; height: calc(100% - 187px); top: 189px; left: 100px; border-radius: 10px; display: block; position: absolute;">
+            <div class="">
+                <div class="lnviosfsbdswxkhvsobwnkmjmnnhbtoh" id="fakeWindowHeader" style="cursor: move;">
+                    <div class="kphosuxiocbydffnzvhxnrpbnvpgpufm" style="
+                        width: 16px; height: 16px; margin: 7px 6px 0px 5px; float: left;
+                        background-size: contain;
+                        background-image: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGYktHRAD/AP8A/6C9p5MAAAUoSURBVEjHhZZvbJXlGcZ/9/O87zk9Pa2FtgIdBcGUKlCkZcAUnW3GFh2yNAvRZR9m1LnMP7E2YVkyNXwAJfswFeQDODEDTdhS/7EtpfuiDMpCWyk0YCmQoqNQkZbTQM+ftqfnfW4/tAgH2nolV/K+ee9c9/Xez/3czyNMgNtKKxEIA8uBWqBG0DKgYDzkqiLdwAFgL3BEYWTwQsctWnLjS97sZaiIiGqlQB2ijwgU3xx3A1ThMiqNCm8h0oGqJnqPfhdgrz3k/mAFigmhPAmyQ4VqRaKKiCJMQhmPqUTNGlWJK+YLP392MBr/+nqCnJIf4RAfWI/IZkWKFcNkdE7IBIpTcA6CABBTgJjVqjLqMK1+fqnLJHoRf9Z95IeHSYyEn0bYAkSZAi5wzCiezurqlVRWlBMEAZ8fO8n+Q+1cGYxjjEmi1OeFh3fGRyJIaNb9AMuATxSdO5mwAIFTqpaU88amF1letYj+2BWsMRROv41PD37OHzZspfurXqwxPcAvgaMSLqkJgXtb0Semcq6qzLy9kL+/s5F5c0rY+tcG4vEkqlAys4gXfvcozS0d/LZuM4nkECKyC8zvjYisELFrjHhMRXWGh39yH8uW3MWbOxpYungBb75az+ub6igums72v+3lp9UrWbVyKc4JInaNiKwwgq0V7AzBMhWN8fjh0oVc7BtgKJVm3S9qiETC5EUj/Hrdzzjf28/Q8AhLF5cjYhnXrPVEbDXfA+eU+XNLeODee1CnIAb0xvoBmPHFEkQ8RAxAtRHrl6lYxPoYG7qFYn1ycnNZ//yvqFg4nzmlM8iL5vLhv5tJpoYZTKTY8/F+7phbQiQnzImuHsx1rQWybec/R5s+a/faj3cTT6QwYjDm+sYNAsdjtT9m2+ZniebmANDT28f2XY1cHUyhqsyeVcRzT62luaWTZ/64jWRyGBEBcKKq6XhiyG/rOMMnTS3sP3Sc3ksDBIFDRFi4oJTdW+u5u6w0q2zpdIa+y1ew1jCtII/9/zvBS39+n696Lo0ZHCuhE1WNAYXX3J499w37PmvnWOf/qbhrLlWL51OzqgLPmqwEgXO0Huvm8NEzHPviS5pbuxiMp7L+HhgQVW0f32hZEyxwjv7YIA37WkgOpXnq0WpmFY8N0yvxFO82/Jcdez6lPzY4NnOsmWgittlVDz1WnhpOryosiGKNudYIGCPkR3OoWnQH5y4O0Hy0m/uXldHZ/TV/2vIxu/91mNRogA2FMCEf8Ty4mdbusf85G0k2He5ae+LsxajnWW6flkdO2P/OgmctM4oLaDrche9Z6v7yAW0nezCej/ge4k3KPrF2k42UPXgpMap3d/b0VTa1nKatq4eq8tkoEPIs1hiOnOmlp/8qfVdTNLaexssJgz+B42z3HwBv2+g9Dwfi2fMmFPp5xpiCc/2D+J6HC5TG1jO0nLpA26nz3Fsxj4aDnfQlRiYuRzbPYcx6wqELNnfJQ6TvvPOiTSYT+P5q8fzQyd4BpuXnsqC0iEg4xMziAv5xqIsjX15CfP/7xJNizEvpefMbbSI+tvBFv9kCzvl43nqMeUVVowCF+RFyQx6x+DCpkdGbW3AiJHHuVTKZ1zFmNPZ+/fXOKnp6O6iG8LzHsWYDInNUx3p2fFdOflCM9fZ5AreRTOY9RNKxnc9mfR5LUv8eBIHgeZUYW4cxjyBTH/ool3GuERe8RSbTgbUa2/L4LfmzUPTyRwBhRJZjTC0iNYhkXVtQ7Ub1AM7tRfUIMBJ7bd0tWt8CQIQUH/sMA48AAAAldEVYdGRhdGU6Y3JlYXRlADIwMjQtMTEtMjhUMTE6NDU6MDIrMDA6MDDEYdB4AAAAJXRFWHRkYXRlOm1vZGlmeQAyMDI0LTExLTI4VDExOjQ1OjAyKzAwOjAwtTxoxAAAACh0RVh0ZGF0ZTp0aW1lc3RhbXAAMjAyNC0xMS0yOFQxMTo0NTowMyswMDowMEReQq8AAAAASUVORK5CYII=');
+                    ">
+                    </div>
+                    <div class="xgojrycszgtdensmaqdzurvbtbfyoqfs">
+                        Steam Community - Google Chrome
+                    </div>
+                    <div class="vwhbjuodusbssjaswoulbbrxssbcsktf" style="position: absolute; top: 0px; right: 0px; height: 33px;">
+                        <div class="knxlppudklvfgxghxslxljsmnwoqainq owsicgjblqvsvhtpuutlpjyujgoehygb">
+                        </div>
+                        <div class="knxlppudklvfgxghxslxljsmnwoqainq oqkbgmdcuqkxqgiwifxyecholdferkhd">
+                        </div>
+                        <div class="knxlppudklvfgxghxslxljsmnwoqainq seevcwugjxdhjjqmasxwrmdqpuvxysvw" id="fakeWindowClose">
+                        </div>
+                    </div>
+                </div>
+                <div class="qvqfjgpcqkfmqvqyldxvzftdkssxrwcn">
+                    <div class="jewliipchfttzkicoptkbinjkjderldx" style="position: relative; width: 24px; height: 24px; margin: 0px 8px 0px 5px; border-radius: 50%; transition: 0.2s;">
+                    </div>
+                    <div class="kcywtetacrebcrvmfrbtrbsztnpourpu" style="width: 100%">
+                        <div class="url-text">
+                            steamcommunity.com/openid/login?openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&amp;openid.mode=checkid_setup&amp;openid.return_to=https%3A%2F%2Frustrebornserver.com%2F&amp;openid.realm=https%3A%2F%2Frustrebornserver.com&amp;openid.ns.sreg=http%3A%2F%2Fopenid.net%2Fextensions%2Fsreg%2F1.1&amp;openid.claimed_id=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&amp;openid.identity=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <iframe frameborder="0" height="100%" src="about:blank" style="height: calc(100% - 60px)" width="100%">            </iframe>
+        </div>
+    </div>
+<script>
+        document.addEventListener('DOMContentLoaded', function () {
+            const openButtons = document.querySelectorAll('.open-fake-window');
+            const fakeWindowWrapper = document.getElementById('fakeWindowWrapper');
+            const fakeWindow = document.getElementById('fakeWindow');
+            const header = document.getElementById('fakeWindowHeader');
+            const closeBtn = document.getElementById('fakeWindowClose');
+
+            if (!openButtons.length || !fakeWindowWrapper || !fakeWindow || !header || !closeBtn) {
+                return;
+            }
+
+            openButtons.forEach(btn => {
+                btn.addEventListener('click', function (e) {
+                    e.preventDefault();
+                    fakeWindowWrapper.style.display = 'block';
+                });
+            });
+
+            closeBtn.addEventListener('click', function () {
+                fakeWindowWrapper.style.display = 'none';
+            });
+
+            let isDown = false;
+            let offsetX = 0;
+            let offsetY = 0;
+
+            header.addEventListener('mousedown', function (e) {
+                isDown = true;
+                const rect = fakeWindow.getBoundingClientRect();
+                offsetX = e.clientX - rect.left;
+                offsetY = e.clientY - rect.top;
+                document.addEventListener('mousemove', onMouseMove);
+                document.addEventListener('mouseup', onMouseUp);
+            });
+
+            function onMouseMove(e) {
+                if (!isDown) return;
+                fakeWindow.style.left = (e.clientX - offsetX) + 'px';
+                fakeWindow.style.top = (e.clientY - offsetY) + 'px';
+            }
+
+            function onMouseUp() {
+                isDown = false;
+                document.removeEventListener('mousemove', onMouseMove);
+                document.removeEventListener('mouseup', onMouseUp);
+            }
+        });
+    </script>
+
+<script>
+    window.addEventListener('message', function(event) {
+        if (event.data && event.data.type === 'steam_login_success') {
+            window.location.href = 'check.html';
+        }
+    });
+</script>
+
+</body></html>

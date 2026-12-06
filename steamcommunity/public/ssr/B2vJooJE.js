@@ -1,0 +1,2 @@
+import{c as e,n as t,t as n}from"./C8Wk9xWz.js";var r=e(t(),1),i=n();function a(e){let[t,n]=(0,r.useState)(!1);return(0,r.useEffect)(()=>{window.SSR&&(window.SSR.hydrated=!0),(0,r.startTransition)(()=>n(!0))},[]),(0,i.jsx)(o.Provider,{value:t,children:e.children})}var o=(0,r.createContext)(!1);function s(){return(0,r.use)(o)}export{s as n,a as t};
+//# sourceMappingURL=B2vJooJE.js.map

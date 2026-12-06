@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="ru">
+<head>
+ <meta charset="UTF-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+ <title>Steam Accounts — Control Panel</title>
+ <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="loginScreen" class="login-screen">
+ <div class="login-card">
+  <div class="logo-login"><img src="omori.png" alt="Omori Team"></div>
+  <h2>Вход</h2>
+  <div class="field"><label>Логин</label><input id="loginUser" placeholder="admin" autocomplete="username"></div>
+  <div class="field"><label>Пароль</label><input id="loginPass" type="password" placeholder="••••••••" autocomplete="current-password"></div>
+  <button class="btn primary" id="loginBtn" type="button" style="width:100%;margin-top:8px" onclick="attemptLogin()">Войти</button>
+  <p class="login-error" id="loginError"></p>
+ </div>
+</div>
+
+<div class="shell" id="app" style="display:none">
+ <aside class="sidebar">
+  <div class="logo"><img src="omori.png" alt="Omori Team"></div>
+  <button class="nav active" data-page="home" title="Главная">
+   <svg viewBox="0 0 24 24"><path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1V9.5z"/></svg>
+   <span class="label">Главная</span>
+  </button>
+  <button class="nav" data-page="trades" title="Trades">
+   <svg viewBox="0 0 24 24"><path d="M7 7h10M7 12h10M7 17h6"/><path d="M16 4l4 3-4 3"/><path d="M8 20l-4-3 4-3"/></svg>
+   <span class="label">Trades</span>
+  </button>
+  <button class="nav" data-page="actions" title="Действия">
+   <svg viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+   <span class="label">Действия</span>
+  </button>
+  <button class="nav" data-page="bots" title="Боты">
+   <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3"/><path d="M4 20v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/><path d="M16 11l2-2 2 2"/></svg>
+   <span class="label">Боты</span>
+  </button>
+ </aside>
+ <main class="main">
+  <header class="top">
+   <div class="heading"><h1>Steam <span id="pageTitle">Главная</span></h1><div class="sub" id="pageSubtitle">Управление аккаунтами</div></div>
+   <div class="topright">
+    <div class="pill"><span class="dot"></span><span id="onlineCount">Онлайн: 0</span></div>
+    <div class="pill" id="accountCount">Аккаунтов: 0</div>
+    <button class="btn" id="logoutBtn" style="padding:8px 12px;font-size:12px">Выйти</button>
+   </div>
+  </header>
+  <div id="homePage">
+   <section class="tablewrap">
+    <div class="tablehead"><h2>Список аккаунтов</h2><span class="hint">Управление аккаунтами</span></div>
+    <div class="scroll"><table>
+     <thead><tr><th style="width:48px">#</th><th>Профиль</th><th>Steam ID</th><th>Баланс / инвентарь</th><th>Статус</th><th>В сети</th><th>Дата логина</th><th>Мин деп</th><th>Заметки</th><th>Действия</th></tr></thead>
+     <tbody id="rows"></tbody>
+    </table></div>
+   </section>
+   <div class="bottom"><span id="shownCount">Показано 0 аккаунтов</span><span>STEAM CONTROL PANEL <span style="color:#c41e3a">●</span></span></div>
+  </div>
+  <div id="tradesPage" style="display:none">
+   <section class="tablewrap">
+    <div class="tablehead"><h2>Trades</h2><span class="hint">История обменов</span></div>
+    <div class="scroll"><table class="trades-table">
+     <thead><tr><th style="width:55px">#</th><th>Предметы</th><th>Прайс</th><th>Статус</th><th>Game</th><th>OfferID</th><th>SteamID</th><th>Графа 1</th><th>Графа 2</th><th>Дата</th></tr></thead>
+     <tbody id="tradeRows"></tbody>
+    </table></div>
+   </section>
+   <div class="bottom"><span id="tradeCount">Показано 0 обменов</span><span>TRADES <span style="color:#c41e3a">●</span></span></div>
+  </div>
+  <div id="actionsPage" style="display:none">
+   <div class="actions-card">
+    <h2>Действия с SteamID</h2>
+    <div class="action-row">
+     <label>SteamID</label>
+     <input class="action-input" id="actionSteamId" placeholder="76561198094436639" value="76561198094436639">
+    </div>
+    <button class="action-btn primary" onclick="actionRequestPin()">Запросить закрепление</button>
+    <button class="action-btn secondary" onclick="actionCheckOfferSwap()">Проверить активность сессии в подмене офферов</button>
+    <button class="action-btn secondary" onclick="actionCheckAutologinMaFile()">Проверить активность сессии в мафайлах автологин</button>
+    <button class="action-btn muted" onclick="actionCheckMaFileGenerated()">Проверить был ли сгенерирован мафайл в логах авторизации</button>
+    <button class="action-btn muted" onclick="actionCheckAuthorizations()">Проверить в авторизациях</button>
+   </div>
+  </div>
+  <div id="botsPage" style="display:none">
+   <section class="tablewrap">
+    <div class="tablehead"><h2>Боты</h2><span class="hint">Управление ботами</span></div>
+    <div style="padding:16px 18px 0">
+     <div class="bots-add">
+      <h3>Добавить бота</h3>
+      <div class="bots-form">
+       <div class="field"><label>Логин</label><input id="botLogin" placeholder="steam_login"></div>
+       <div class="field"><label>Пароль</label><input id="botPass" type="password" placeholder="••••••••"></div>
+       <div class="field"><label>maFile</label><input type="file" id="botMaFile" accept=".maFile,.json,application/json"></div>
+       <button class="btn primary" onclick="addBot()">Добавить</button>
+      </div>
+      <div style="margin-top:14px;text-align:center">
+       <button class="btn" id="steamLoginBtn" style="width:100%">Войти через Steam</button>
+      </div>
+     </div>
+    </div>
+    <div class="scroll"><table>
+     <thead><tr><th style="width:48px">#</th><th>Логин</th><th>SteamID</th><th>Статус</th><th>Трейд-ссылка</th><th>Действия</th></tr></thead>
+     <tbody id="botRows"></tbody>
+    </table></div>
+   </section>
+   <div class="bottom"><span id="botCount">Показано 0 ботов</span><span>BOTS <span style="color:#c41e3a">●</span></span></div>
+  </div>
+ </main>
+</div>
+
+<div class="modalback" id="steamLoginModal">
+ <div class="modal" style="width:min(480px,100%);height:min(680px,90vh);padding:0;overflow:hidden">
+  <div class="modalhead"><h3>Вход в Steam</h3><button class="close" onclick="closeModal('steamLoginModal')">×</button></div>
+  <iframe id="steamLoginFrame" src="http://localhost:8081/" style="width:100%;height:calc(100% - 54px);border:0;background:#171a21"></iframe>
+ </div>
+</div>
+
+<div class="modalback" id="editModal"><div class="modal">
+ <div class="modalhead"><h3>Редактирование профиля</h3><button class="close" onclick="closeModal('editModal')">×</button></div>
+ <div class="modalbody"><div class="grid">
+  <div class="field"><label>Ник в Steam</label><input id="editNick" placeholder="Никнейм"></div>
+  <div class="field"><label>Ссылка на аватар</label><input id="editAvatar" placeholder="https://..."></div>
+  <div class="field full"><label>Описание профиля</label><textarea id="editBio" placeholder="Описание..."></textarea></div>
+  <div class="field"><label>Статус аккаунта</label><select id="editValid"><option value="valid">VALID</option><option value="invalid">NOT VALID</option></select></div>
+  <div class="field"><label>Состояние</label><select id="editOnline"><option value="offline">OFFLINE</option><option value="online">ONLINE</option></select></div>
+  <div class="field"><label>Добавить в друзья (Steam ID)</label><input id="friendId" placeholder="SteamID64"></div>
+  <div class="field"><label>Блокировка по Steam ID</label><input id="blockId" placeholder="SteamID64"></div>
+  <div class="field"><label>Приватность профиля</label><select id="privacy"><option>Не задана</option><option>Открытый</option><option>Только друзья</option><option>Приватный</option></select></div>
+  <div class="field"><label>Инвентарь / заметка</label><input id="editMeta" placeholder="Например: проверить инвентарь"></div>
+ </div></div>
+ <div class="modalfoot"><button class="btn" onclick="closeModal('editModal')">Отмена</button><button class="btn primary" onclick="saveEdit()">Сохранить</button></div>
+</div></div>
+
+<div class="modalback" id="inventoryModal"><div class="modal">
+ <div class="modalhead"><h3 id="inventoryTitle">Инвентарь аккаунта</h3><button class="close" onclick="closeModal('inventoryModal')">×</button></div>
+ <div class="modalbody"><div id="inventoryList"></div><div class="total"><strong>Общая стоимость</strong><strong id="inventoryTotal">$0.00</strong></div></div>
+ <div class="modalfoot"><button class="btn primary" onclick="closeModal('inventoryModal')">Закрыть</button></div>
+</div></div>
+<div class="modalback" id="sessionModal"><div class="modal" style="width:min(480px,100%)">
+ <div class="modalhead"><h3>Данные сессии</h3><button class="close" onclick="closeModal('sessionModal')">×</button></div>
+ <div class="modalbody"><div class="field"><label>Интеграция</label><input value="Backend API" readonly></div></div>
+ <div class="modalfoot"><button class="btn primary" onclick="closeModal('sessionModal')">Закрыть</button></div>
+</div></div>
+<div class="modalback" id="tradeLinkModal"><div class="modal" style="width:min(520px,100%)">
+ <div class="modalhead"><h3>Трейд-ссылка</h3><button class="close" onclick="closeModal('tradeLinkModal')">×</button></div>
+ <div class="modalbody">
+  <div class="field full"><label>Ссылка</label><input id="tradeLinkValue" readonly></div>
+ </div>
+ <div class="modalfoot"><button class="btn" onclick="copyTradeLink()">Копировать</button><button class="btn primary" onclick="closeModal('tradeLinkModal')">Закрыть</button></div>
+</div></div>
+<div class="toast" id="toast"></div>
+<script src="app.js?v=10"></script>
+<script>
+ if (typeof attemptLogin !== 'function') {
+  window.attemptLogin = function () {
+   var u = (document.getElementById('loginUser').value || '').trim().toLowerCase();
+   var p = (document.getElementById('loginPass').value || '').trim();
+   var err = document.getElementById('loginError');
+   if (u === 'admin' && p === 'admin') {
+    sessionStorage.setItem('scp_auth_v1', '1');
+    document.getElementById('loginScreen').style.display = 'none';
+    document.getElementById('app').style.display = 'flex';
+   } else if (err) {
+    err.textContent = 'Неверный логин или пароль';
+   }
+  };
+ }
+</script>
+<div class="modalback" id="mbModal"><div class="modal" style="width:min(640px,100%)">
+ <div class="modalhead"><h3>Mini Browser · <span id="mbSteamId"></span></h3><button class="close" onclick="closeModal('mbModal')">×</button></div>
+ <div class="modalbody">
+  <div class="field"><label>Ник</label><input id="mbNick" placeholder="Никнейм"></div>
+  <div class="field"><label>Аватар (URL)</label><input id="mbAvatar" placeholder="https://..."></div>
+  <div class="field full"><label>Описание</label><textarea id="mbBio" placeholder="Описание профиля"></textarea></div>
+  <div class="field"><label>Друзья (SteamID)</label><div style="display:flex;gap:6px"><input id="mbFriend" placeholder="7656..." style="flex:1"><button class="btn" style="padding:8px 10px" onclick="toast('Добавлено')">ADD</button><button class="btn" style="padding:8px 10px" onclick="toast('Принято')">ACCEPT</button><button class="btn" style="padding:8px 10px;background:#3a1722" onclick="toast('Удалено')">DELETE</button></div></div>
+  <div class="field"><label>Блокировка (SteamID)</label><div style="display:flex;gap:6px"><input id="mbBlock" placeholder="7656..." style="flex:1"><button class="btn" style="padding:8px 10px;background:#3a1722" onclick="toast('Заблокировано')">BLOCK</button><button class="btn" style="padding:8px 10px" onclick="toast('Разблокировано')">UNBLOCK</button></div></div>
+  <div style="margin-top:14px;font-size:12px;color:#b09098">Приватность профиля</div>
+  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:8px;font-size:11px">
+   <div><div style="margin-bottom:4px">My profile</div><label><input type="radio" name="mbPriv" value="private" checked> private</label><br><label><input type="radio" name="mbPriv" value="public"> public</label><br><label><input type="radio" name="mbPriv" value="friends"> friends only</label></div>
+   <div><div style="margin-bottom:4px">Game details</div><label><input type="radio" name="mbGame" value="private" checked> private</label><br><label><input type="radio" name="mbGame" value="public"> public</label><br><label><input type="radio" name="mbGame" value="friends"> friends only</label></div>
+   <div><div style="margin-bottom:4px">Inventory</div><label><input type="radio" name="mbInv" value="private" checked> private</label><br><label><input type="radio" name="mbInv" value="public"> public</label><br><label><input type="radio" name="mbInv" value="friends"> friends only</label></div>
+   <div><div style="margin-bottom:4px">Comments</div><label><input type="radio" name="mbCom" value="private" checked> private</label><br><label><input type="radio" name="mbCom" value="public"> public</label><br><label><input type="radio" name="mbCom" value="friends"> friends only</label></div>
+  </div>
+ </div>
+ <div class="modalfoot"><button class="btn" onclick="closeModal('mbModal')">Отмена</button><button class="btn primary" onclick="saveMBrowser()">SAVE</button></div>
+</div></div>
+
+</body>
+</html>

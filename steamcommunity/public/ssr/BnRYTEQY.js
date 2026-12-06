@@ -1,0 +1,2 @@
+function e(e,t,...n){console.assert?n.length==0?console.assert(!!e,t):console.assert(!!e,t,...n):e||console.warn(t,...n)}function t(e,t,...n){if(console.assert?n.length==0?console.assert(!!e,t):console.assert(!!e,t,...n):e||console.warn(t,...n),!e)throw t}function n(t,n,...r){e(!1,n,...r)}export{e as n,n as r,t};
+//# sourceMappingURL=BnRYTEQY.js.map

@@ -1,0 +1,2 @@
+import{c as e,n as t,t as n}from"./C8Wk9xWz.js";import{o as r,t as i}from"./D6iKDuXF.js";import{t as a}from"./D5i1RJZe.js";import{t as o}from"./CbBRHtC1.js";import{t as s}from"./CXjHU2vP.js";t();var c=e(a(),1),l=n();function u(e){let{className:t,cursor:n=`pointer`,...a}=e,u=r({...a,cursor:n,className:(0,c.default)(o(),t)},i);return(0,l.jsx)(s,{...u})}export{u as t};
+//# sourceMappingURL=9A5zxOPb.js.map

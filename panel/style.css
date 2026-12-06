@@ -1,0 +1,67 @@
+:root{--bg:#0a0507;--panel:#140a0e;--panel2:#1a0c12;--line:#3a1a24;--muted:#b09098;--text:#f8e8ec;--red:#c41e3a;--red2:#8b0000;--blood:#6b0f1a;--purple:#8b2f4a;--green:#20d997;--amber:#f7b84b}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 8% -5%,#4a0a12 0,transparent 40%),radial-gradient(ellipse at 92% 105%,#3a0818 0,transparent 45%),var(--bg);color:var(--text);font:13px Inter,Segoe UI,Arial,sans-serif;min-height:100vh}
+.login-screen{position:fixed;inset:0;background:radial-gradient(ellipse at 20% 10%,#4a0a12 0,transparent 50%),#0a0507;display:flex;align-items:center;justify-content:center;z-index:100}
+.login-card{width:min(380px,90%);background:linear-gradient(145deg,#1e1016,#12080c);border:1px solid #5a2030;border-radius:18px;padding:32px 28px;box-shadow:0 25px 80px #000c,0 0 40px #c41e3a22;text-align:center}
+.logo-login{width:72px;height:72px;border-radius:18px;overflow:hidden;margin:0 auto 18px;border:1px solid #5a2030;box-shadow:0 0 24px #c41e3a55}
+.logo-login img{width:100%;height:100%;object-fit:cover}
+.login-card h2{margin:0 0 22px;font-size:20px;letter-spacing:-.3px}
+.login-error{color:#ff7187;font-size:12px;margin:10px 0 0;min-height:16px}
+.shell{display:flex;min-height:100vh}.sidebar{width:72px;border-right:1px solid #3a1a24;background:#0c0608;display:flex;align-items:center;flex-direction:column;padding:19px 0;gap:8px;flex-shrink:0;position:relative;z-index:20}.logo{width:48px;height:48px;border-radius:14px;overflow:hidden;box-shadow:0 0 24px #c41e3a66;margin-bottom:18px;border:1px solid #5a2030}.logo img{width:100%;height:100%;object-fit:cover;display:block}.nav{width:42px;height:42px;border:1px solid transparent;border-radius:12px;background:transparent;color:#c0a0a8;cursor:pointer;position:relative;display:grid;place-items:center;transition:.18s}.nav svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.8}.nav.active,.nav:hover{background:#2a1018;border-color:#c41e3a;color:#ffc0c8;box-shadow:0 0 16px #c41e3a33}.nav .label{position:absolute;left:54px;top:50%;transform:translateY(-50%) translateX(-8px);background:#1a0c10;border:1px solid #4a2030;color:#f8e8ec;padding:6px 12px;border-radius:8px;font-size:12px;font-weight:500;white-space:nowrap;opacity:0;pointer-events:none;transition:.2s;box-shadow:0 8px 24px #000a}.nav:hover .label{opacity:1;transform:translateY(-50%) translateX(0)}.main{padding:27px 28px 22px;min-width:0;flex:1}.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px}.heading h1{font-size:23px;margin:0 0 5px;letter-spacing:-.5px}.heading h1 span{color:#d0b0b8;font-weight:400}.sub{color:var(--muted);font-size:12px}.topright{display:flex;align-items:center;gap:12px}.pill{border:1px solid var(--line);background:#140a0e;border-radius:20px;padding:9px 13px;color:#e8d0d6}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 10px #20d997;margin-right:7px}.tablewrap{border:1px solid #3a1a24;border-radius:14px;overflow:hidden;background:linear-gradient(180deg,#140a0e,#0c0608);box-shadow:0 18px 55px #000c}.tablehead{padding:17px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.tablehead h2{font-size:14px;margin:0;font-weight:600}.hint{color:var(--muted);font-size:11px}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:1040px}thead{background:#140a0e}th{height:43px;text-align:left;color:#b09098;font-size:10px;font-weight:600;letter-spacing:.55px;text-transform:uppercase;padding:0 13px;border-bottom:1px solid #3a1a24;white-space:nowrap}td{padding:11px 13px;border-bottom:1px solid #2a1218;color:#f0e0e4;white-space:nowrap;height:57px}tbody tr{transition:.18s}tbody tr:hover{background:#1e0e14}tbody tr:last-child td{border-bottom:0}.empty{height:260px;text-align:center;color:#a08088}.emptyicon{font-size:28px;color:#c41e3a;margin-bottom:13px}.empty strong{display:block;color:#f0e0e4;font-size:14px;margin-bottom:6px}.steamid{font-family:Consolas,monospace;color:#e0b0c0;font-size:12px}.balance{border:0;background:none;color:#24dda0;font-weight:700;font-size:13px;padding:5px 7px;border-radius:7px;cursor:pointer}.balance:hover{background:#12372e;box-shadow:0 0 15px #1fdb9920}.status{display:inline-flex;align-items:center;gap:7px;border-radius:20px;padding:6px 9px;font-size:11px;font-weight:700}.valid{color:#28dfa0;background:#0d3029}.invalid{color:#ff7187;background:#391a25}.online{color:#29dda0}.offline{color:#9298ad}.presence{display:flex;align-items:center;gap:7px}.presence i{width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 9px currentColor}.note{background:#140a0e;border:1px solid #3a1a24;border-radius:7px;padding:7px 9px;color:#f0e0e4;width:180px;outline:none}.note:focus{border-color:#c41e3a;box-shadow:0 0 0 2px #c41e3a22}.actions{display:flex;gap:7px}.iconbtn{width:32px;height:32px;border:1px solid #3a1a24;background:#1a0c12;border-radius:9px;color:#e0c0c8;display:grid;place-items:center;cursor:pointer;font-size:14px;transition:.16s}.iconbtn:hover{border-color:#c41e3a;color:#ffc0c8;background:#2a1018;transform:translateY(-1px)}.iconbtn.danger:hover{border-color:#a9364e;color:#ff8294;background:#3a1722}.bottom{display:flex;justify-content:space-between;color:#8a7078;font-size:11px;padding:13px 4px}.modalback{position:fixed;inset:0;background:#020208cc;display:none;align-items:center;justify-content:center;padding:20px;z-index:5;backdrop-filter:blur(7px)}.modalback.show{display:flex}.modal{width:min(620px,100%);max-height:88vh;overflow:auto;background:linear-gradient(145deg,#1e1016,#12080c);border:1px solid #5a2030;border-radius:17px;box-shadow:0 25px 90px #000c,0 0 32px #c41e3a33}.modalhead{display:flex;justify-content:space-between;align-items:center;padding:19px 21px;border-bottom:1px solid var(--line)}.modalhead h3{margin:0;font-size:16px}.close{background:none;border:0;color:#b09098;font-size:22px;cursor:pointer}.modalbody{padding:20px 21px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.field{display:flex;flex-direction:column;gap:7px}.field.full{grid-column:1/-1}.field label{font-size:11px;color:#b09098}.field input,.field textarea,.field select{background:#0c0608;border:1px solid #3a1a24;color:#f8e8ec;border-radius:9px;padding:10px 11px;outline:none;font:inherit}.field textarea{min-height:75px;resize:vertical}.field input:focus,.field textarea:focus,.field select:focus{border-color:#c41e3a;box-shadow:0 0 0 2px #c41e3a22}.modalfoot{display:flex;justify-content:flex-end;gap:9px;padding:15px 21px;border-top:1px solid var(--line)}.btn{border:1px solid #4a2030;background:#1a0c12;color:#f0e0e4;padding:9px 14px;border-radius:9px;cursor:pointer;font-weight:600}.btn.primary{background:linear-gradient(135deg,#c41e3a,#8b0000);border-color:#c41e3a;color:white;box-shadow:0 5px 18px #c41e3a44}.btn:hover{filter:brightness(1.12)}.gamecard{display:flex;justify-content:space-between;align-items:center;padding:12px 13px;background:#140a0e;border:1px solid #3a1a24;border-radius:10px;margin-bottom:8px}.gamecard strong{display:block;font-size:12px}.gamecard small{color:#b09098}.gamevalue{color:#25dda0;font-weight:700}.total{display:flex;justify-content:space-between;padding:14px;background:#2a1018;border:1px solid #6a2030;border-radius:10px;margin-top:14px}.total strong{color:#ffc0c8}.toast{position:fixed;bottom:22px;right:24px;background:#1a0c12;border:1px solid #5a2030;color:#f8e8ec;padding:12px 16px;border-radius:10px;box-shadow:0 10px 35px #0009;opacity:0;transform:translateY(8px);transition:.2s;pointer-events:none;z-index:10}.toast.show{opacity:1;transform:translateY(0)}
+@media(max-width:800px){.sidebar{width:55px}.main{padding:20px 13px}.top{align-items:flex-start;gap:12px;flex-direction:column}.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.topright{flex-wrap:wrap}.nav .label{display:none}}
+
+.trades-table{min-width:1250px}.trades-table td{height:55px}.trade-price{color:#25dda0;font-weight:700}.trade-status{display:inline-flex;padding:6px 9px;border-radius:20px;background:#1c1018;color:#d0b0b8;font-size:11px}.trade-status.completed{background:#0d3029;color:#28dfa0}.trade-status.pending{background:#382817;color:#f7bd61}.trade-status.cancelled{background:#391a25;color:#ff7187}
+
+.actions-card{max-width:640px;margin:0 auto;background:linear-gradient(145deg,#1e1016,#12080c);border:1px solid #5a2030;border-radius:17px;padding:28px 32px;box-shadow:0 18px 55px #000c}
+.actions-card h2{margin:0 0 22px;font-size:18px;text-align:center;letter-spacing:-.3px}
+.action-row{margin-bottom:14px}
+.action-row label{display:block;margin-bottom:6px;color:#b09098;font-size:11px}
+.action-input{width:100%;background:#0c0608;border:1px solid #3a1a24;color:#f8e8ec;border-radius:9px;padding:12px 14px;font:inherit;outline:none}
+.action-input:focus{border-color:#c41e3a;box-shadow:0 0 0 2px #c41e3a22}
+.action-btn{width:100%;padding:12px;border:0;border-radius:9px;font-weight:600;cursor:pointer;transition:.16s;margin-bottom:10px;font-size:13px;color:#fff}
+.action-btn.primary{background:linear-gradient(135deg,#c41e3a,#8b0000)}
+.action-btn.secondary{background:linear-gradient(135deg,#a02040,#6b1020)}
+.action-btn.muted{background:#2a1218;color:#e0c0c8;border:1px solid #4a2030}
+.action-btn:hover{filter:brightness(1.12);transform:translateY(-1px)}
+.bots-add{background:linear-gradient(145deg,#1e1016,#12080c);border:1px solid #4a2030;border-radius:14px;padding:20px;margin-bottom:18px}
+.bots-add h3{margin:0 0 16px;font-size:15px;font-weight:600}
+.bots-form{display:grid;grid-template-columns:1fr 1fr 1.2fr auto;gap:12px;align-items:end}
+.bots-form .field{margin:0}
+.bots-form button{height:42px;padding:0 18px}
+@media(max-width:900px){.bots-form{grid-template-columns:1fr}}
+#steamLoginFrame{background:#171a21}
+/* Стили для поля "Мин деп" */
+.min-dep {
+    background: #140a0e;
+    border: 1px solid #3a1a24;
+    border-radius: 7px;
+    padding: 7px 9px;
+    color: #ffc0c8; /* Мягкий розово-красный цвет для цифр */
+    width: 70px;
+    outline: none;
+    font: inherit;
+    font-size: 12px;
+    text-align: center;
+    transition: .2s;
+    -moz-appearance: textfield;
+}
+
+/* Убираем стандартные стрелочки у input type="number" */
+.min-dep::-webkit-outer-spin-button,
+.min-dep::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+/* Свечение при клике */
+.min-dep:focus {
+    border-color: #c41e3a;
+    box-shadow: 0 0 0 2px #c41e3a22;
+    color: #fff;
+}
+
+/* Стиль для даты логина, чтобы она не бросалась в глаза */
+td.login-date {
+    color: #858ba3;
+    font-size: 12px;
+    font-family: Consolas, monospace;
+}

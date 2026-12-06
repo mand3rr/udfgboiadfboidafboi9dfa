@@ -1,0 +1,2 @@
+import{c as e,n as t,t as n}from"./C8Wk9xWz.js";function r(e,t){let n=window.SSR?.clientAssets?.moduleMap?.[e];return n?import(new URL(n,document.baseURI).href):Promise.reject(Error(`Failed to load module ${e}`))}var i=e(t(),1),a=n(),o=new Map;function s(e){if(!window.SSR?.clientAssets?.moduleMap?.[e.i])return null;let t=o.get(e.i);return t||(t=i.lazy(e.l),o.set(e.i,t)),(0,a.jsx)(i.Suspense,{children:(0,a.jsx)(t,{s:e.s})})}export{r as n,s as t};
+//# sourceMappingURL=BRWXz2ga.js.map

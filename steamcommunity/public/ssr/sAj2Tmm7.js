@@ -1,0 +1,2 @@
+import{n as e}from"./DJW9zvMc.js";function t(t,r){return t?.public_data?.profile_url?`${e.COMMUNITY_BASE_URL}id/${t.public_data.profile_url}`:n(t?.public_data?.steamid||r)}function n(t){return t?`${e.COMMUNITY_BASE_URL}profiles/${t}`:``}export{t};
+//# sourceMappingURL=sAj2Tmm7.js.map

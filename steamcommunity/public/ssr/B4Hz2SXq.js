@@ -1,0 +1,2 @@
+import{n as e}from"./B2vJooJE.js";var t=Intl.DateTimeFormat().resolvedOptions().timeZone,n=`document`in globalThis?document.cookie.split(`;`).find(e=>e.trim().startsWith(`timezoneName`))?.split(`=`)[1]:void 0,r=n&&decodeURIComponent(n);function i(){return e()?t:r??t}function a(){`document`in globalThis&&t&&(document.cookie=`timezoneName=${t};expires=${new Date(Date.now()+31536e6).toUTCString()};path=/;Secure;SameSite=None;`)}a();export{i as n,a as t};
+//# sourceMappingURL=B4Hz2SXq.js.map

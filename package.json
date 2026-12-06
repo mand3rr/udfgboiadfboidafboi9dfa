@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "steamcommunity": "^3.50.3"
+  }
+}

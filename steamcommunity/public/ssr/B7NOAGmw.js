@@ -1,0 +1,2 @@
+import{n as e}from"./DJW9zvMc.js";import{n as t}from"./DlrgV-WV.js";function n(){return t().languages.map(e=>r(e.strISOCode))}function r(t){return t.length==2&&e.COUNTRY?`${t}-${e.COUNTRY}`:t}export{n as t};
+//# sourceMappingURL=B7NOAGmw.js.map

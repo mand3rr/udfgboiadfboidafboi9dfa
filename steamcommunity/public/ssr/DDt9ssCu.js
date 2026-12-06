@@ -1,0 +1,2 @@
+var e={PerYear:31536e3,PerMonth:2628e3,PerWeek:604800,PerDay:86400,PerHour:3600,PerMinute:60};function t(e,t){return e.getFullYear()==t.getFullYear()&&e.getMonth()==t.getMonth()&&e.getDate()==t.getDate()}function n(e,t){return e.getFullYear()==t.getFullYear()}function r(e){return new Promise(t=>setTimeout(t,e))}function i(){return Math.floor(Date.now()/1e3)}export{r as a,e as i,t as n,n as r,i as t};
+//# sourceMappingURL=DDt9ssCu.js.map

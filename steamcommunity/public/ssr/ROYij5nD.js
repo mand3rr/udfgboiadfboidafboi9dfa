@@ -1,0 +1,2 @@
+import{c as e,n as t,t as n}from"./C8Wk9xWz.js";import{t as r}from"./Bi07VFGp.js";var i=e(t(),1),a=n();function o(e){let{depth:t}=(0,i.useContext)(s);return(0,a.jsx)(s.Provider,{value:{depth:t+1},children:(0,a.jsx)(r,{...e})})}var s=i.createContext({depth:0});function c(){return(0,i.useContext)(s).depth}export{c as n,o as t};
+//# sourceMappingURL=ROYij5nD.js.map

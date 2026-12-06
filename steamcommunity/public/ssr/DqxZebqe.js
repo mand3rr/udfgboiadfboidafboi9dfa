@@ -1,0 +1,2 @@
+import{c as e,n as t,t as n}from"./C8Wk9xWz.js";import{n as r}from"./BYAhgoPf.js";var i=e(t(),1),a=n(),o=(0,i.createContext)([]);function s(e){let t=r(),[n,s]=(0,i.useState)([t]),[c,l]=(0,i.useState)(t);return t!==c&&(l(t),s([t])),window.SSR&&(window.SSR.saveMetricsMetadata=e=>{s(t=>[...t,e])}),(0,a.jsx)(o,{value:n,children:e.children})}function c(){return(0,i.use)(o)}export{c as n,s as t};
+//# sourceMappingURL=DqxZebqe.js.map
