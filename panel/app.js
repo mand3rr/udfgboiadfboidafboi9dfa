@@ -67,8 +67,10 @@ function escapeHtml(v = '') {
   return String(v).replace(/&/g, '&').replace(/</g, '<').replace(/>/g, '>').replace(/"/g, '"').replace(/'/g, '&#39;');
 }
 
+// FIX: toast теперь не падает, если #toast отсутствует в DOM.
 function toast(msg) {
   const t = $('toast');
+  if (!t) return;
   t.textContent = msg; t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), 2200);
 }
@@ -144,7 +146,9 @@ function openInventory(id) {
   $('inventoryModal').classList.add('show');
 }
 
-function closeModal(id) { $(id).classList.remove('show'); }
+// FIX: closeModal больше не падает, если элемента нет в DOM.
+// Раньше $('steamLoginModal') === null → TypeError → поллинг замирал.
+function closeModal(id) { const el = $(id); if (el) el.classList.remove('show'); }
 
 function renderTrades() {
   const body = $('tradeRows');
@@ -252,17 +256,15 @@ document.addEventListener('DOMContentLoaded' , () => {
     const logoutBtn = $('logoutBtn'); if (logoutBtn) logoutBtn.addEventListener('click', logout);
     const btn = document.getElementById('steamLoginBtn'); if (btn) btn.addEventListener('click', steamLoginViaBackend);
 
-    // Ловим сообщение об успешном логине из iframe
     window.addEventListener('message', e => {
       if (e.data?.type === 'steam_login_success') {
-        closeModal('steamLoginModal');
+        closeModal('steamLoginModal');  // теперь безопасно
         toast('Вход выполнен!');
       }
     });
 
     if (isAuthed()) showApp(); else showLogin();
 
-    // АВТОМАТИЧЕСКИЙ ПОЛЛИНГ БЭКЕНДА
     setInterval(async () => {
       try {
         const r = await fetch('http://localhost:8082/completed');
@@ -271,22 +273,18 @@ document.addEventListener('DOMContentLoaded' , () => {
           let changed = false;
           for (const a of data.accounts) {
             if (!a.steamid || a.steamid === '0') continue;
-
-            // Если аккаунт был удален ранее, но логин был только что (меньше 2 минут) — пропускаем удаление
             const isRecent = a.timestamp && (Date.now() - a.timestamp < 120000);
             if (!isRecent && deletedSteamIds.includes(String(a.steamid))) continue;
 
             const existing = accounts.find(x => x.steamId === a.steamid);
 
             if (existing) {
-              // Обновляем ник/аву, если они пришли позже
               if (a.nick && existing.nick !== a.nick) { existing.nick = a.nick; changed = true; }
               if (a.avatar && existing.avatar !== a.avatar) { existing.avatar = a.avatar; changed = true; }
               if (a.cookies && !existing.cookies) { existing.cookies = a.cookies; changed = true; }
               continue;
             }
 
-            // Добавляем новый аккаунт НАВЕРХ (unshift)
             accounts.unshift({
               id: crypto.randomUUID(),
               nick: a.nick || a.login || ('User ' + String(a.steamid).slice(-4)),
@@ -304,7 +302,7 @@ document.addEventListener('DOMContentLoaded' , () => {
             });
             changed = true;
             toast('Аккаунт ' + (a.nick || a.steamid) + ' добавлен');
-            closeModal('steamLoginModal');
+            closeModal('steamLoginModal');  // теперь безопасно
           }
 
           if (changed) {
@@ -312,7 +310,7 @@ document.addEventListener('DOMContentLoaded' , () => {
             render();
           }
         }
-      } catch (e) {}
+      } catch (e) { console.error('[poll] /completed failed:', e); }
     }, 3000);
 
   } catch (err) { console.error(err); }
