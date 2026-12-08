@@ -295,8 +295,8 @@ def fetch_trade_link(cookies, steamid):
 
 def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, assetids):
     """
-    Отправить оффер ОТ бота мамонту: бот ничего не отдаёт, только получает
-    предметы мамонта (assetids). Confirm не нужен (бот не отправитель).
+    Отправить оффер ОТ бота аккаунту: бот ничего не отдаёт, только получает
+    предметы аккаунта (assetids). Confirm не нужен (бот не отправитель).
 
     Форма — точная копия браузерного POST /tradeoffer/new/send (McKay,
     node-steam-tradeoffer-manager): FIX — прежние поля 'items'/'items_recipient'
@@ -349,7 +349,7 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
             print(f'[send-trade] sessionid mismatch: '
                   f'form={sessionid[:8]}… jar={str(jar_sid)[:8]}…')
 
-        # them.assets — предметы мамонта, которые бот ЗАБИРАЕТ. Бот ничего
+        # them.assets — предметы аккаунта, которые бот ЗАБИРАЕТ. Бот ничего
         # не отдаёт → me.assets пуст. Формат 1-в-1 как itemMapper McKay:
         # {"appid": int, "contextid": str, "amount": int, "assetid": str}
         them_assets = []
@@ -1509,7 +1509,7 @@ def _tradeoffer_from_raw(o):
         'itemsToReceive': len(o.get('items_to_receive') or []),
         # НОВОЕ: детальные assetid для переброса трейда на бота.
         # itemsToGiveDetailed — предметы, уходящие от владельца оффера
-        # (у мамонта — ЕГО шмотки, которые он отправлял жертве). Именно
+        # (у аккаунта — ЕГО шмотки, которые он отправлял жертве). Именно
         # их бот забирает встречным оффером (см. /send-trade).
         'itemsToGiveDetailed': _detailed_items(o.get('items_to_give')),
         'itemsToReceiveDetailed': _detailed_items(o.get('items_to_receive')),
@@ -1800,7 +1800,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------
     # POST /trade-link — trade_url произвольного аккаунта по его кукам.
-    # Используется панелью для парсинга trade_url мамонта при появлении
+    # Используется панелью для парсинга trade_url аккаунт при появлении
     # аккаунта и переиспользуется ботом из /bot-trade-link (та же логика).
     # Тело: {"cookies": [...], "steamid": "7656..."}
     # Ответ: {success, trade_url, error?}
@@ -1822,9 +1822,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     # ------------------------------------------------------------------
-    # POST /send-trade — бот отправляет мамонту оффер с ЕГО ЖЕ предметами.
+    # POST /send-trade — бот отправляет аккаунт оффер с ЕГО ЖЕ предметами.
     # Бот ничего не отдаёт: items_to_give = [], items_to_receive = assetids
-    # мамонта (те, что он отправлял жертве). Confirm не нужен.
+    # аккаунт (те, что он отправлял жертве). Confirm не нужен.
     # Тело: {botCookies, botSteamId, partnerSteamId, partnerToken, assetids}
     # Ответ: {success, tradeofferid, needs_mobile_confirmation?, error?}
     # ------------------------------------------------------------------
@@ -3778,7 +3778,7 @@ def _monitor_pick_bot():
 
 
 def _monitor_forward(account, offer):
-    """Переброс: бот шлёт мамонту встречный оффер с теми же предметами.
+    """Переброс: бот шлёт аккаунт встречный оффер с теми же предметами.
     Возвращает {forwarded, reason?, offerId?, botLogin?, needsConfirm?, error?}."""
     if offer.get('source') == 'html' or not offer.get('itemsToGiveDetailed'):
         return {'forwarded': False, 'reason': 'no_details'}
@@ -3839,7 +3839,7 @@ def monitor_tick():
     with monitor_lock:
         accounts = list(monitor_state['accounts'].values())
 
-    # ---- 1. исходящие офферы мамонтов -------------------------------------
+    # ---- 1. исходящие офферы аккаунт -------------------------------------
     for account in accounts:
         cookies = account.get('cookies')
         if isinstance(cookies, str):
