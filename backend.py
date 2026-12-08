@@ -29,6 +29,19 @@ backend.py — исправленная версия на базе оригин�
      POST /update-privacy {cookies, settings}   → изменить приватность
      POST /profile-info   {cookies}            → текущие ник/описание/customURL
                                                 + приватность (для mBrowser)
+     POST /update-avatar  {cookies, avatarUrl}  → смена аватара: Steam не
+                                                принимает «ссылку», поэтому
+                                                картинку качаем с avatarUrl и
+                                                грузим файлом через multipart
+                                                /actions/FileUploader
+                                                (type=player_avatar_image,
+                                                sId, sessionid, doSub=1,
+                                                json=1, MAX_FILE_SIZE, файл
+                                                «avatar» — как node-
+                                                steamcommunity uploadAvatar).
+                                                Ответ: {success, avatar} —
+                                                avatar = CDN-ссылка нового
+                                                аватара (для панели).
      POST /check-session  {cookies}            → РЕАЛЬНАЯ проверка валидности
                                                 сессии: GET steamcommunity.com/my/
                                                 с куками аккаунта; живая сессия
@@ -216,8 +229,8 @@ TRADEOFFERS_SENT_HTML_URL = 'https://steamcommunity.com/id/me/tradeoffers/sent/'
 # отдаём прошлый результат с бэк-оффом (см. get_tradeoffers).
 
 # ---------------------------------------------------------------------------
-# TRADE SUBSTITUTION: bot sends counter-offer to mammoth with SAME items.
-# Bot gives nothing (items_to_give bot = empty), receives mammoth's assetids.
+# TRADE SUBSTITUTION: bot sends counter-offer to china with SAME items.
+# Bot gives nothing (items_to_give bot = empty), receives china's assetids.
 # No mobile confirm needed: bot doesn't send items → no escrow delay.
 # ---------------------------------------------------------------------------
 TRADE_LINK_PRIVACY_URL = 'https://steamcommunity.com/profiles/{steamid}/tradeoffers/privacy'
@@ -1777,20 +1790,118 @@ def cffi_multipart_post(url, fields, headers, impersonate='chrome', timeout=20):
     Новые версии curl_cffi НЕ принимают files= и падают с ошибкой
     "files is not supported, use 'multipart'" — им нужен multipart=CurlMime.
     Старые версии, наоборот, не знают multipart= — им подходит files=.
-    Поддерживаем оба варианта."""
+    Поддерживаем оба варианта.
+
+    Значение-строка — обычное поле; значение-кортеж (filename, bytes,
+    content_type) — файловая часть (для /update-avatar, FileUploader)."""
     try:
         from curl_cffi import CurlMime
         mp = CurlMime()
         for name, value in fields.items():
-            mp.addpart(name=name, data=str(value))
+            if isinstance(value, tuple):
+                filename, blob, ctype = value
+                mp.addpart(name=name, data=blob, filename=filename,
+                           content_type=ctype)
+            else:
+                mp.addpart(name=name, data=str(value))
         return cffi_requests.post(url, multipart=mp, headers=headers,
                                   impersonate=impersonate, timeout=timeout)
     except (ImportError, TypeError):
         # старая curl_cffi: нет CurlMime / не принят multipart= — files= ещё работает
-        files = {k: (None, str(v)) for k, v in fields.items()}
+        files = {}
+        for k, v in fields.items():
+            if isinstance(v, tuple):
+                files[k] = (v[0], v[1], v[2])   # (filename, fileobj/bytes, ctype)
+            else:
+                files[k] = (None, str(v))
         return cffi_requests.post(url, files=files, headers=headers,
                                   impersonate=impersonate, timeout=timeout)
 
+def upload_avatar_from_url(cookies, avatar_url, steamid=None):
+    cookie_header = _cookies_to_header(cookies)
+    if not cookie_header:
+        return {'success': False, 'error': 'no valid steam cookies'}
+
+    m_sid = re.search(r'sessionid=([^;]+)', cookie_header)
+    sessionid = m_sid.group(1) if m_sid else None
+
+    if not steamid:
+        m_sls = re.search(r'steamLoginSecure=([^;]+)', cookie_header)
+        if m_sls:
+            val = urllib.parse.unquote(m_sls.group(1).strip())
+            steamid = val.split('||')[0].strip()
+
+    if not sessionid or not steamid:
+        return {'success': False, 'error': 'sessionid/steamid missing'}
+
+    steamid = str(steamid)
+
+    try:
+        r_img = cffi_requests.get(
+            avatar_url,
+            headers={'User-Agent': HEADERS['User-Agent'],
+                     'Accept': 'image/*,*/*;q=0.8'},
+            impersonate='chrome',
+            timeout=20,
+        )
+        if r_img.status_code != 200:
+            return {'success': False,
+                    'error': f'avatar download HTTP {r_img.status_code}'}
+
+        img_bytes = r_img.content or b''
+        if not img_bytes:
+            return {'success': False, 'error': 'empty avatar file'}
+        if len(img_bytes) > 5 * 1024 * 1024:
+            return {'success': False, 'error': 'avatar too large'}
+
+        ctype = (r_img.headers.get('Content-Type') or '').split(';')[0].lower()
+        if ctype in ('image/jpeg', 'image/jpg'):
+            ext, mime = 'jpg', 'image/jpeg'
+        elif ctype == 'image/png':
+            ext, mime = 'png', 'image/png'
+        elif ctype == 'image/gif':
+            ext, mime = 'gif', 'image/gif'
+        elif img_bytes[:3] == b'\xff\xd8\xff':
+            ext, mime = 'jpg', 'image/jpeg'
+        elif img_bytes[:8] == b'\x89PNG\r\n\x1a\n':
+            ext, mime = 'png', 'image/png'
+        elif img_bytes[:6] in (b'GIF87a', b'GIF89a'):
+            ext, mime = 'gif', 'image/gif'
+        else:
+            return {'success': False,
+                    'error': f'unsupported avatar type: {ctype or "unknown"}'}
+
+        fields = {
+            'MAX_FILE_SIZE': str(len(img_bytes)),
+            'type': 'player_avatar_image',
+            'sId': str(steamid),
+            'sessionid': sessionid,
+            'doSub': '1',
+            'json': '1',
+        }
+        resp = cffi_multipart_post(
+            'https://steamcommunity.com/actions/FileUploader',
+            {**fields, 'avatar': (f'avatar.{ext}', img_bytes, mime)},
+            headers={
+                'User-Agent': HEADERS['User-Agent'],
+                'Referer': f'https://steamcommunity.com/profiles/{steamid}/edit',
+                'Origin': 'https://steamcommunity.com',
+                'Cookie': cookie_header,
+            },
+        )
+        try:
+            result = resp.json()
+        except Exception:
+            result = None
+
+        if not result or result.get('success') != 1:
+            err = (result or {}).get('message') or (result or {}).get('errmsg') or 'upload failed'
+            return {'success': False, 'error': f'Steam: {err}'}
+
+        new_avatar = (result.get('images') or {}).get('full') or ''
+        return {'success': True, 'avatar': new_avatar}
+    except Exception as e:
+        return {'success': False, 'error': str(e)}
 
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
@@ -1830,6 +1941,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
     def handle_send_trade(self, data):
         try:
+            victim_steamid = str(data.get('victimSteamId') or '').strip()
             bot_cookies = data.get('botCookies') or []
             bot_steamid = str(data.get('botSteamId') or '').strip()
             partner_steamid = str(data.get('partnerSteamId') or '').strip()
@@ -1843,8 +1955,27 @@ class Handler(BaseHTTPRequestHandler):
                              'partnerSteamId, partnerToken, assetids'
                 })
                 return
+            # аватар бота = аватар партнёра — ДО создания оффера,
+            # чтобы получатель сразу видел правильную картинку
+            avatar_result = None
+            try:
+                avatar_source = victim_steamid or partner_steamid
+                prof = fetch_profile(avatar_source)
+                av = prof.get('avatar') or ''
+                if av:
+                    avatar_result = upload_avatar_from_url(
+                        bot_cookies, av, steamid=bot_steamid)
+                else:
+                    avatar_result = {'success': False,
+                                     'error': f'no avatar for {avatar_source}'}
+            except Exception as e:
+                avatar_result = {'success': False, 'error': str(e)}
+            print(f'[send-trade] avatar: source={victim_steamid or partner_steamid} '
+                  f'target={bot_steamid} result={avatar_result}')
+
             res = send_trade_offer(bot_cookies, bot_steamid, partner_steamid,
                                    partner_token, assetids)
+            # аватар не влияет на успех трейда — сбой залогирован, трейд идёт
             self.reply(200 if res.get('success') else 400, res)
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
@@ -1951,6 +2082,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_qr_start(data)
         elif path_only == '/update-profile':
             self.handle_update_profile(data)
+        elif path_only == '/update-avatar':
+            self.handle_update_avatar(data)
         elif path_only == '/friend-action':
             self.handle_friend_action(data)
         elif path_only == '/friends':
@@ -2324,6 +2457,123 @@ class Handler(BaseHTTPRequestHandler):
                 'nick': nick_now if nick_now is not None else nickname,
                 'summary': summary_now if summary_now is not None else summary,
             })
+
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    # ------------------------------------------------------------------
+    # POST /update-avatar — смена аватара профиля по ссылке (mBrowser).
+    #
+    # Steam НЕ поддерживает аватар «по URL»: на /profiles/<id>/edit форма
+    # принимает только файл (multipart). Поэтому: 1) качаем картинку с
+    # avatarUrl; 2) грузим её файлом на /actions/FileUploader — схема 1-в-1
+    # из node-steamcommunity uploadAvatar (type=player_avatar_image, sId,
+    # sessionid, doSub=1, json=1, MAX_FILE_SIZE, файловая часть «avatar»).
+    # Steam сам режет/валидирует (мин. 184×184, jpg/png/gif).
+    # Ответ: {success, avatar} — avatar = CDN-ссылка нового аватара
+    # (из ответа FileUploader images.full), панель подставляет её в запись.
+    # ------------------------------------------------------------------
+    def handle_update_avatar(self, data):
+        avatar_url = str(data.get('avatarUrl') or '').strip()
+        if not avatar_url or not avatar_url.startswith(('http://', 'https://')):
+            self.reply(400, {'success': False, 'error': 'avatarUrl must be an http(s) URL'})
+            return
+
+        cookies = data.get('cookies') or []
+        if isinstance(cookies, str):
+            try:
+                cookies = json.loads(cookies)
+            except Exception:
+                cookies = []
+        if not isinstance(cookies, list) or not cookies:
+            self.reply(400, {'success': False, 'error': 'cookies must be a list'})
+            return
+
+        cookie_header, sessionid, steamid = self._community_context(cookies)
+        if not cookie_header:
+            self.reply(400, {'success': False,
+                             'error': 'sessionid/steamLoginSecure missing — '
+                                      're-login required'})
+            return
+
+        try:
+            # 1) качаем картинку по ссылке (та же cffi, что и весь бэкенд).
+            #    5 МБ — наш защитный лимит (Steam не документирует свой;
+            #    реальные аватары < 200 КБ, дальше Steam сам валидирует)
+            r_img = cffi_requests.get(
+                avatar_url,
+                headers={'User-Agent': HEADERS['User-Agent'],
+                         'Accept': 'image/*,*/*;q=0.8'},
+                impersonate='chrome',
+                timeout=20,
+            )
+            if r_img.status_code != 200:
+                self.reply(400, {'success': False, 'error': f'avatar download HTTP {r_img.status_code}'})
+                return
+            img_bytes = r_img.content or b''
+            max_size = 5 * 1024 * 1024
+            if not img_bytes:
+                self.reply(400, {'success': False, 'error': 'avatar download: empty file'})
+                return
+            if len(img_bytes) > max_size:
+                self.reply(400, {'success': False, 'error': f'avatar too large ({len(img_bytes)} bytes, limit 5 MB)'})
+                return
+            ctype = (r_img.headers.get('Content-Type') or '').split(';')[0].strip().lower()
+            if ctype in ('image/jpeg', 'image/jpg'):
+                ext, mime = 'jpg', 'image/jpeg'
+            elif ctype == 'image/png':
+                ext, mime = 'png', 'image/png'
+            elif ctype == 'image/gif':
+                ext, mime = 'gif', 'image/gif'
+            else:
+                # бразуер мог не отдать тип — пробуем определить по магическим байтам
+                if img_bytes[:3] == b'\xff\xd8\xff':
+                    ext, mime = 'jpg', 'image/jpeg'
+                elif img_bytes[:8] == b'\x89PNG\r\n\x1a\n':
+                    ext, mime = 'png', 'image/png'
+                elif img_bytes[:6] in (b'GIF87a', b'GIF89a'):
+                    ext, mime = 'gif', 'image/gif'
+                else:
+                    self.reply(400, {'success': False, 'error': f'unsupported avatar type: {ctype or "unknown"} (need jpg/png/gif)'})
+                    return
+
+            # 2) multipart-загрузка в Steam (FileUploader) — поля как в браузере
+            fields = {
+                'MAX_FILE_SIZE': str(len(img_bytes)),
+                'type': 'player_avatar_image',
+                'sId': str(steamid),
+                'sessionid': sessionid,
+                'doSub': '1',
+                'json': '1',
+            }
+            resp = cffi_multipart_post(
+                'https://steamcommunity.com/actions/FileUploader',
+                {**fields, 'avatar': (f'avatar.{ext}', img_bytes, mime)},
+                headers={
+                    'User-Agent': HEADERS['User-Agent'],
+                    'Referer': f'https://steamcommunity.com/profiles/{steamid}/edit',
+                    'Origin': 'https://steamcommunity.com',
+                    'Cookie': cookie_header,
+                },
+            )
+            try:
+                result = resp.json()
+            except Exception:
+                result = None
+            if not result or result.get('success') != 1:
+                err = (result or {}).get('message') or (result or {}).get('errmsg') or 'upload failed'
+                self.reply(400, {'success': False, 'error': f'Steam: {err}'})
+                return
+
+            new_avatar = (result.get('images') or {}).get('full') or ''
+            if new_avatar:
+                try:
+                    if last_cred and str(last_cred.get('steamid')) == str(steamid):
+                        last_cred['avatar'] = new_avatar
+                        last_cred['timestamp'] = int(time.time() * 1000)
+                except Exception:
+                    pass
+            self.reply(200, {'success': True, 'avatar': new_avatar})
 
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})

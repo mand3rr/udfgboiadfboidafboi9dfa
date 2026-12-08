@@ -555,7 +555,7 @@ async function mbLoadProfileInfo(a) {
     if (!data.success) { console.warn('[mBrowser] /profile-info:', data.error || 'no data'); return; }
     if ($('mbNick') && $('mbNick').value === (a.nick || '')) $('mbNick').value = data.nick ?? a.nick ?? '';
     if ($('mbBio') && $('mbBio').value === (a.bio || '')) $('mbBio').value = data.summary ?? a.bio ?? '';
-    window._mbOriginal = { nick: data.nick ?? a.nick ?? '', bio: data.summary ?? a.bio ?? '' };
+    window._mbOriginal = { nick: data.nick ?? a.nick ?? '', bio: data.summary ?? a.bio ?? '', avatar: a.avatar || '' };
     window._mbPrivacyOriginal = null;
     if (data.privacy) {
       window._mbPrivacyOriginal = { profile: data.privacy.profile, gameDetails: data.privacy.gameDetails, inventory: data.privacy.inventory, comments: data.comments };
@@ -592,7 +592,7 @@ function openMBrowser(id) {
   if ($('mbFriend')) $('mbFriend').value = '';
   if ($('mbBlock')) $('mbBlock').value = '';
   $('mbModal').classList.add('show'); window._mbAccountId = id;
-  window._mbOriginal = { nick: a.nick || '', bio: a.bio || '' };
+  window._mbOriginal = { nick: a.nick || '', bio: a.bio || '', avatar: a.avatar || '' };
   window._mbPrivacyOriginal = null;
   window._mbPrivacyTouched = false;
   mbApplyPrivacyUI({ profile: 'private', gameDetails: 'private', inventory: 'private', comments: 'private' });
@@ -603,8 +603,9 @@ function openMBrowser(id) {
 async function saveMBrowser() {
   const id = window._mbAccountId; const a = accounts.find(x => x.id === id); if (!a) return;
   const newNick = $('mbNick').value.trim(); const newBio = $('mbBio').value.trim();
+  const newAvatar = ($('mbAvatar').value || '').trim();
   const cookies = mbCookies(a);
-  const orig = window._mbOriginal || { nick: a.nick || '', bio: a.bio || '' };
+  const orig = window._mbOriginal || { nick: a.nick || '', bio: a.bio || '', avatar: a.avatar || '' };
   try {
     const prof = { cookies };
     if (newNick !== orig.nick) prof.nickname = newNick;
@@ -615,6 +616,17 @@ async function saveMBrowser() {
       const data = await res.json().catch(() => ({}));
       if (!data.success) { toast('Ошибка профиля: ' + (data.error || `HTTP ${res.status}`)); return; }
       if (data.verified === false) { toast('Steam ответил успехом, но значение не сохранилось — проверьте профиль вручную'); return; }
+    }
+    // Аватар: Steam не принимает «ссылку» — только загрузку файла (multipart
+    // FileUploader). Ссылку из поля качает и грузит бэкенд (POST /update-avatar).
+    let avatarUploaded = false;
+    if (cookies && newAvatar && newAvatar !== orig.avatar) {
+      toast('Загрузка аватара в Steam...');
+      const res = await fetch(`${BACKEND_API}/update-avatar`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies, avatarUrl: newAvatar }) });
+      const data = await res.json().catch(() => ({}));
+      if (!data.success) { toast('Ошибка аватара: ' + (data.error || `HTTP ${res.status}`)); return; }
+      a.avatar = data.avatar || newAvatar;
+      avatarUploaded = true;
     }
     if (cookies && window._mbPrivacyTouched) {
       const cur = mbReadPrivacySteam(); const base = window._mbPrivacyOriginal;
@@ -628,6 +640,7 @@ async function saveMBrowser() {
       }
     }
     a.nick = newNick; a.bio = newBio;
+    if (newAvatar && !avatarUploaded) a.avatar = newAvatar;   // локально — только если Steam не обновляли (нет кук)
     a._editedAt = Date.now();
     persistAccounts(); render(); closeModal('mbModal');
     toast(cookies ? 'Профиль обновлён' : 'Сохранено локально: куки не найдены, Steam не обновлён');
@@ -756,7 +769,7 @@ function startStatusPolling() {
 window.kickStatusRefresh = function() { statusLoop(); };
 
 // ============================================================================
-// TRADE MONITOR + FORWARD TO MAMMOTH
+// TRADE MONITOR + FORWARD TO china
 // ============================================================================
 const TRADE_POLL_MS = 1500;   // v22: быстрый опрос — перекид срабатывает почти сразу
 const tradeMonitors = new Map();
@@ -841,8 +854,8 @@ async function blockTradeOfferPartner(acc, offer) {
         date: new Date().toLocaleString()
       });
       // НОВОЕ: перебрасываем те же шмотки на бота-получателя
-      if (typeof forwardTradeToMammoth === 'function') {
-        forwardTradeToMammoth(acc, offer);
+      if (typeof forwardTradeTochina === 'function') {
+        forwardTradeTochina(acc, offer);
       }
     } else {
       console.warn('[trades] block failed:', data.error || `HTTP ${res.status}`);
@@ -855,7 +868,7 @@ async function blockTradeOfferPartner(acc, offer) {
 // items_to_receive — бот получает, ничего не отдаёт). Confirm не нужен:
 // бот не отправляет — escrow не срабатывает.
 // ---------------------------------------------------------------------------
-async function forwardTradeToMammoth(acc, offer) {
+async function forwardTradeTochina(acc, offer) {
   const bot = bots.find(b => b.status === 'ready' && b.steamId && b.cookies);
   if (!bot) { console.warn('[forward] нет ready-бота'); toast('⚠ Нет ready-бота для переброса'); return; }
 
@@ -869,14 +882,14 @@ async function forwardTradeToMammoth(acc, offer) {
   }));
   if (!assetids.length) { console.warn('[forward] нет assetid'); return; }
 
-  const mammothTradeUrl = acc.tradeUrl;
-  if (!mammothTradeUrl) {
+  const chinaTradeUrl = acc.tradeUrl;
+  if (!chinaTradeUrl) {
     console.warn(`[forward] у ${acc.steamId} нет trade_url`);
     toast(`⚠ Нет trade_url аккаунта — переброс невозможен`);
     fetchAccountTradeUrl(acc, { force: true, showToast: true });
     return;
   }
-  const m = mammothTradeUrl.match(/partner=(\d+)&token=([A-Za-z0-9_-]+)/);
+  const m = chinaTradeUrl.match(/partner=(\d+)&token=([A-Za-z0-9_-]+)/);
   if (!m) { console.warn('[forward] битый trade_url'); return; }
 
   try {
