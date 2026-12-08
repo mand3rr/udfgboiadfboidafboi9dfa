@@ -3,39 +3,29 @@ const ACCOUNTS_KEY = 'scp_accounts_v1';
 const BOTS_KEY = 'scp_bots_v1';
 const TRADES_KEY = 'scp_trades_v1';
 const DELETED_KEY = 'scp_deleted_v1';
+const BLOCKED_LOG_KEY = 'scp_blockedlog_v1';   // v24: обработанные офферы (offerId → partner), переживает перезапуск
 const API_BASE_URL = '/api';
-
-// FIX: адрес backend-сервера (backend.py слушает порт 8082) вынесен в константу —
-// раньше был захардкожен в каждом fetch.
 const BACKEND_API = 'http://localhost:8082';
 
-console.log('[scp] app.js v20 loaded (SVG-иконки в графе «Действия»: печенька для куки, планета для mBrowser)');
+console.log('[scp] app.js v24 loaded (при старте старые трейды не перебрасываются заново — только помечаются)');
 
-// --- SVG-иконки для кнопок (графа «Действия» + боты) --------------------
-// Все на currentColor — цвет подхватывается из CSS .iconbtn (не зависит
-// от style.css на машине пользователя). Формы из Lucide v1.89 (ISC-лицензия),
-// планета собрана вручную (у Lucide её нет): круг + наклонённое кольцо.
 const ICONS = {
-  // Печенье: круг с надкусанным краем и крошками-чипсами
   cookie: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11.496 2c.324-.016.558.292.529.615a4 4 0 0 0 4.235 4.368.713.713 0 0 1 .758.757 4 4 0 0 0 4.366 4.237c.323-.03.63.204.614.527a10 10 0 0 1-2.915 6.566A1 1 0 1 1 4.93 4.918 10 10 0 0 1 11.496 2"/><path d="M11 17h.01"/><path d="M12 12h.01"/><path d="M16 16h.01"/><path d="M16 3h.01"/><path d="M21 4h.01"/><path d="M21 8h.01"/><path d="M7 14h.01"/><path d="M9 8h.01"/></svg>',
-  // Планета с кольцом: mBrowser
   planet: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5.5"/><path d="M20.8 7.6c1.5 1 2.2 2 1.9 2.9-.5 1.7-4.7 2.2-10.4 1.4C6.6 11.1 2.8 9.3 3.3 7.6c.3-.9 1.4-1.4 3-1.7"/><path d="M5.6 6.2C4.7 5.4 4.3 4.7 4.5 4c.5-1.4 4.6-1.5 9.5-.4 3.4.8 6 2 6.6 3"/></svg>',
-  // Копирование Steam ID: жетон с ID
   copyId: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="M8 9.5h8M8 12.5h5M8 15.5h8"/></svg>',
-  // Копирование (трейд-ссылка): две стопки
   copy: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
-  // Обновление сессии: круговая стрелка
   refresh: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
-  // Удаление: корзина
   trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
 };
 
-// Версия панели: отправляется с каждым /tradeoffers-запросом монитора.
-// Бэкенд печатает её в терминал при первом опросе — если в браузере
-// исполняется старая версия app.js, это будет видно сразу в логе.
-const PANEL_VERSION = 20;
-
+const PANEL_VERSION = 24;
 const CREDENTIALS = { user: 'admin', pass: 'admin' };
+// v24: точка запуска панели. Офферы, созданные в Steam раньше этого момента,
+// считаются «существовавшими до запуска»: при первом опросе монитора они
+// только помечаются в журнале обработанных — без блокировки, без переброса
+// и без записи в «Trades». Переброс работает только для трейдов, которые
+// появились у мамонта уже при работающей панели.
+const PANEL_STARTED_AT = Date.now();
 
 const backend = {
   listAccounts: () => fetch(`${API_BASE_URL}/accounts`),
@@ -72,11 +62,8 @@ function showLogin() {
 function attemptLogin() {
   const u = ($('loginUser').value || '').trim().toLowerCase();
   const p = ($('loginPass').value || '').trim();
-  if (u === CREDENTIALS.user && p === CREDENTIALS.pass) {
-    setAuthed(true); showApp();
-  } else {
-    $('loginError').textContent = 'Неверный логин или пароль';
-  }
+  if (u === CREDENTIALS.user && p === CREDENTIALS.pass) { setAuthed(true); showApp(); }
+  else { $('loginError').textContent = 'Неверный логин или пароль'; }
 }
 
 function logout() { setAuthed(false); showLogin(); }
@@ -86,21 +73,39 @@ function loadData() {
   try { bots = JSON.parse(localStorage.getItem(BOTS_KEY) || '[]'); } catch { bots = []; }
   try { trades = JSON.parse(localStorage.getItem(TRADES_KEY) || '[]'); } catch { trades = []; }
   try { deletedSteamIds = JSON.parse(localStorage.getItem(DELETED_KEY) || '[]'); } catch { deletedSteamIds = []; }
+  // v24: восстановление журнала обработанных офферов из localStorage.
+  // Раньше он был только в памяти: каждый перезапуск панели начинал с
+  // пустого журнала, первый опрос считал «новыми» ВСЕ активные трейды
+  // мамонта и перебрасывал их заново. Теперь журнал переживает перезапуск.
+  try {
+    for (const p of JSON.parse(localStorage.getItem(BLOCKED_LOG_KEY) || '[]')) {
+      if (Array.isArray(p) && p[0]) tradeBlockedLog.set(String(p[0]), String(p[1] || ''));
+    }
+  } catch { /* битый JSON — начинаем с пустого журнала */ }
+  // v23: у каждой записи трейда должен быть id — по нему работает кнопка
+  // «удалить лог» в таблице. Старым записям (v22-) проставляем здесь.
+  let migrated = false;
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 't' + Date.now() + Math.random().toString(36).slice(2));
+  for (const t of trades) {
+    if (t && typeof t === 'object' && !t.id) { t.id = uid(); migrated = true; }
+  }
+  if (migrated) persistTrades();
 }
 
 function persistAccounts() { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts)); }
 function persistBots() { localStorage.setItem(BOTS_KEY, JSON.stringify(bots)); }
 function persistTrades() { localStorage.setItem(TRADES_KEY, JSON.stringify(trades)); }
 function persistDeleted() { localStorage.setItem(DELETED_KEY, JSON.stringify(deletedSteamIds)); }
+// v24: журнал обработанных офферов → localStorage. Храним последние 2000
+// записей (offerId уникальны, более старые уже неактивны в Steam).
+function persistBlockedLog() {
+  try { localStorage.setItem(BLOCKED_LOG_KEY, JSON.stringify([...tradeBlockedLog].slice(-2000))); } catch { /* переполнение квоты — не критично */ }
+}
 
-// FIX: экранирование было no-op (каждый символ заменялся на самого себя) —
-// никнейм с < > & ломал разметку таблицы. Теперь настоящие HTML-сущности.
 function escapeHtml(v = '') {
   return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-// Анимация «крутится» для кнопки «Обновить сессию» (↻) на время запроса
-// к /check-session. Стиль инъектим из JS, чтобы не зависеть от style.css.
 (() => {
   const s = document.createElement('style');
   s.textContent = '.iconbtn.spin{animation:scp-rotate 0.9s linear infinite}'
@@ -108,10 +113,8 @@ function escapeHtml(v = '') {
   document.head.appendChild(s);
 })();
 
-// FIX: toast теперь не падает, если #toast отсутствует в DOM.
 function toast(msg) {
-  const t = $('toast');
-  if (!t) return;
+  const t = $('toast'); if (!t) return;
   t.textContent = msg; t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), 2200);
 }
@@ -150,10 +153,6 @@ function render() {
   $('shownCount').textContent = `Показано ${accounts.length} аккаунтов`;
 }
 
-// Графа «В сети» — HTML по состоянию из чекера (a.state + a.game):
-// online → зелёный ONLINE; away → жёлтый AWAY; ingame → зелёный В ИГРЕ
-// + название игры в скобках; offline → серый OFFLINE. Состояние живёт
-// в a.online ('online'|'away'|'ingame'|'offline'), игра — в a.game.
 function presenceHtml(a) {
   const st = a.online || 'offline';
   const base = 'display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:700;letter-spacing:.4px';
@@ -161,12 +160,8 @@ function presenceHtml(a) {
     const g = a.game ? ` (${escapeHtml(a.game)})` : '';
     return `<span style="${base};color:#6ff08f"><i style="width:7px;height:7px;border-radius:50%;background:#6ff08f;box-shadow:0 0 6px #6ff08f"></i>В ИГРЕ${g}</span>`;
   }
-  if (st === 'online') {
-    return `<span style="${base};color:#6ff08f"><i style="width:7px;height:7px;border-radius:50%;background:#6ff08f;box-shadow:0 0 6px #6ff08f"></i>ONLINE</span>`;
-  }
-  if (st === 'away') {
-    return `<span style="${base};color:#e8c46f"><i style="width:7px;height:7px;border-radius:50%;background:#e8c46f;box-shadow:0 0 6px #e8c46f"></i>AWAY</span>`;
-  }
+  if (st === 'online') return `<span style="${base};color:#6ff08f"><i style="width:7px;height:7px;border-radius:50%;background:#6ff08f;box-shadow:0 0 6px #6ff08f"></i>ONLINE</span>`;
+  if (st === 'away')   return `<span style="${base};color:#e8c46f"><i style="width:7px;height:7px;border-radius:50%;background:#e8c46f;box-shadow:0 0 6px #e8c46f"></i>AWAY</span>`;
   return `<span style="${base};color:#858ba3"><i style="width:7px;height:7px;border-radius:50%;background:#5a5f74"></i>OFFLINE</span>`;
 }
 
@@ -192,16 +187,12 @@ function removeAccount(id) {
   if (!confirm(`Удалить запись ${a.nick || a.steamId}?`)) return;
   if (a.steamId && !deletedSteamIds.includes(a.steamId)) { deletedSteamIds.push(a.steamId); persistDeleted(); }
   accounts = accounts.filter(x => x.id !== id);
-  if (typeof stopTradeMonitor === 'function') stopTradeMonitor(id); // монитор трейдов глушим тоже
+  if (typeof stopTradeMonitor === 'function') stopTradeMonitor(id);
   persistAccounts(); render(); toast('Запись удалена');
 }
 
-// --- Инвентарь через LOLZTEAM Market API (роут backend /inventory) ---
-// Данные: a.inventory = [{game, value, itemCount, tradableCount,
-// untradableCount, tradableValue, error?}] — цены в USD,
-// a.balance = общая стоимость инвентаря ($), a.inventoryUpdatedAt — ts.
-const INV_STALE_MS = 30 * 60 * 1000; // через 30 мин при открытии — автообновление
-const invLoading = new Set();        // steamid, которые парсятся прямо сейчас
+const INV_STALE_MS = 30 * 60 * 1000;
+const invLoading = new Set();
 
 function money(n) { return '$' + Number(n || 0).toFixed(2); }
 
@@ -219,12 +210,8 @@ function applyInventoryData(acc, data) {
   acc.inventory = data.games || [];
   acc.balance = Number((data.total && data.total.value) || 0);
   acc.inventoryUpdatedAt = data.updatedAt || Date.now();
-  persistAccounts();
-  render();
-  // если модалка этого аккаунта открыта — обновляем её содержимое
-  if (window._invAccountId && window._invAccountId === acc.id) {
-    renderInventoryModal(acc);
-  }
+  persistAccounts(); render();
+  if (window._invAccountId && window._invAccountId === acc.id) renderInventoryModal(acc);
 }
 
 async function fetchInventory(steamid, opts = {}) {
@@ -232,26 +219,15 @@ async function fetchInventory(steamid, opts = {}) {
   invLoading.add(steamid);
   if (opts.showToast) toast('Парсинг инвентаря (LOLZTEAM): CS2, Dota 2, Rust...');
   try {
-    const res = await fetch(`${BACKEND_API}/inventory`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ steamid, force: !!opts.force })
-    });
+    const res = await fetch(`${BACKEND_API}/inventory`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamid, force: !!opts.force }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) {
-      if (opts.showToast) toast('Ошибка инвентаря: ' + (data.error || `HTTP ${res.status}`));
-      return null;
-    }
+    if (!data.success) { if (opts.showToast) toast('Ошибка инвентаря: ' + (data.error || `HTTP ${res.status}`)); return null; }
     const acc = accounts.find(x => x.steamId === steamid);
     if (acc) applyInventoryData(acc, data);
     if (opts.showToast) toast(`Инвентарь: ${money(data.total.value)} · трейдбл ${money(data.total.tradableValue)}`);
     return data;
-  } catch (e) {
-    if (opts.showToast) toast('Ошибка сети: ' + e.message);
-    return null;
-  } finally {
-    invLoading.delete(steamid);
-  }
+  } catch (e) { if (opts.showToast) toast('Ошибка сети: ' + e.message); return null; }
+  finally { invLoading.delete(steamid); }
 }
 
 function renderInventoryModal(a) {
@@ -266,17 +242,12 @@ function renderInventoryModal(a) {
       </div>
       <span class="gamevalue">${money(g.value)}</span>
     </div>`).join('') : '<div class="empty" style="height:100px;padding:28px">Нет данных об инвентаре.</div>';
-
   const t = inventoryTotals(games);
   $('inventoryTotal').textContent = money(t.value);
   const s = $('invSummary');
   if (s) s.innerHTML = hasData ? `
-    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098">
-      <span>Трейдбл предметы</span><b style="color:#7ee0a3">${t.tradableCount} шт · ${money(t.tradableValue)}</b>
-    </div>
-    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098">
-      <span>Антрейдбл предметы</span><b style="color:#ffb36b">${t.untradableCount} шт</b>
-    </div>` : '';
+    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098"><span>Трейдбл предметы</span><b style="color:#7ee0a3">${t.tradableCount} шт · ${money(t.tradableValue)}</b></div>
+    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098"><span>Антрейдбл предметы</span><b style="color:#ffb36b">${t.untradableCount} шт</b></div>` : '';
   const upd = $('inventoryUpdated');
   if (upd) upd.textContent = a.inventoryUpdatedAt
       ? 'Цены: LOLZ Market · обновлено ' + new Date(a.inventoryUpdatedAt).toLocaleString()
@@ -289,7 +260,6 @@ function openInventory(id) {
   $('inventoryTitle').textContent = `Инвентарь · ${a.nick || a.steamId}`;
   renderInventoryModal(a);
   $('inventoryModal').classList.add('show');
-  // данных нет / устарели (>30 мин) — тянем свежие с LOLZTEAM
   const stale = !a.inventoryUpdatedAt || Date.now() - a.inventoryUpdatedAt > INV_STALE_MS;
   if (!Array.isArray(a.inventory) || !a.inventory.length || stale) {
     fetchInventory(a.steamId, { force: stale, showToast: !a.inventory || !a.inventory.length });
@@ -304,28 +274,82 @@ function refreshInventoryModal() {
 
 function closeModal(id) { const el = $(id); if (el) el.classList.remove('show'); }
 
+// Статусы ПЕРЕКИНУТОГО трейда (offer от бота): SENT → ACCEPTED / CANCELLED.
+// Легаси-статусы старых записей (Завершён/Ожидание/Отменён) тоже красятся.
+const TRADE_STATUS_CLS = {
+  'Завершён': 'completed', 'ACCEPTED': 'completed',
+  'Ожидание': 'pending', 'SENT': 'pending',
+  'Отменён': 'cancelled', 'CANCELLED': 'cancelled'
+};
+
+// v23: колонка «Предметы» — только количество, например «254 шт.».
+// Новые записи несут числовое поле itemsCount; старые (v22-) парсим по
+// первой цифре: «5 шт → / ← 0 шт» → «5 шт.», «3 шт ← мамонт» → «3 шт.».
+// Наведение на ячейку показывает исходную строку, если она была другой.
+function fmtItems(t) {
+  if (t && t.itemsCount != null) return `${t.itemsCount} шт.`;
+  const m = String((t && t.items) || '').match(/\d+/);
+  return m ? `${m[0]} шт.` : '—';
+}
+
 function renderTrades() {
   const body = $('tradeRows');
+  const clearBtn = $('clearTradesBtn');
+  if (clearBtn) clearBtn.disabled = !trades.length;
   if (!trades.length) {
-    body.innerHTML = '<tr><td colspan="10" class="empty"><div class="emptyicon">⇄</div><strong>Обменов пока нет</strong>Здесь появится история обменов.</td></tr>';
+    body.innerHTML = '<tr><td colspan="11" class="empty"><div class="emptyicon">⇄</div><strong>Обменов пока нет</strong>Здесь появится история обменов.</td></tr>';
   } else {
-    body.innerHTML = trades.map((t, i) => `<tr>
+    // v23: журнал сверху вниз — самый свежий трейд вверху (#1), старые ниже.
+    // Хранилище остаётся хронологическим (push), порядок показа — reverse.
+    const list = [...trades].reverse();
+    body.innerHTML = list.map((t, i) => {
+      const cls = TRADE_STATUS_CLS[t.status] || '';
+      const hint = (t.status === 'SENT' && t.confirmPending)
+          ? ' title="бот ещё не подтвердил оффер в мобильном Steam"' : '';
+      const shown = fmtItems(t);
+      const itemsTitle = (t.items && t.items !== shown)
+          ? ` title="${escapeHtml(t.items)}"` : '';
+      return `<tr>
       <td style="color:#858ba3">${i+1}</td>
-      <td>${escapeHtml(t.items || '—')}</td>
+      <td${itemsTitle}>${escapeHtml(shown)}</td>
       <td class="trade-price">${escapeHtml(t.price || '—')}</td>
-      <td><span class="trade-status ${t.status === 'Завершён' ? 'completed' : t.status === 'Ожидание' ? 'pending' : t.status === 'Отменён' ? 'cancelled' : ''}">${escapeHtml(t.status || '—')}</span></td>
+      <td><span class="trade-status ${cls}"${hint}>${escapeHtml(t.status || '—')}</span></td>
       <td>${escapeHtml(t.game || '—')}</td>
       <td class="steamid">${escapeHtml(t.offerId || '—')}</td>
       <td class="steamid">${escapeHtml(t.steamId || '—')}</td>
       <td>${escapeHtml(t.column1 || '—')}</td>
       <td>${escapeHtml(t.column2 || '—')}</td>
       <td>${escapeHtml(t.date || '—')}</td>
-    </tr>`).join('');
+      <td><div class="actions"><button class="iconbtn danger" title="Удалить лог трейда" onclick="removeTrade('${t.id}')">${ICONS.trash}</button></div></td>
+    </tr>`;
+    }).join('');
   }
   $('tradeCount').textContent = `Показано ${trades.length} обменов`;
 }
 
-window.addSteamTrade = function(data) { trades.push(data || {}); persistTrades(); renderTrades(); };
+window.addSteamTrade = function(data) {
+  const rec = Object.assign({ id: (crypto.randomUUID ? crypto.randomUUID() : 't' + Date.now() + Math.random().toString(36).slice(2)), ts: Date.now() }, data || {});
+  trades.push(rec); persistTrades(); renderTrades();
+};
+
+// v23: удаление логов трейдов — по одной записи и всем журналом сразу.
+function removeTrade(id) {
+  const t = trades.find(x => x.id === id); if (!t) return;
+  if (!confirm(`Удалить лог трейда ${t.offerId || t.steamId || t.date || ''}?`)) return;
+  trades = trades.filter(x => x.id !== id);
+  if (t.offerId) offerWatch.delete(String(t.offerId));   // смотрели статус — больше не смотрим
+  persistTrades(); renderTrades();
+  toast('Лог трейда удалён');
+}
+
+function clearTrades() {
+  if (!trades.length) return;
+  if (!confirm(`Удалить все логи трейдов (${trades.length})? Действие необратимо.`)) return;
+  trades = [];
+  stopOfferWatch();                                     // следить больше не за чем
+  persistTrades(); renderTrades();
+  toast('Логи трейдов очищены');
+}
 
 function getActionSteamId() { return $('actionSteamId').value.trim() || '76561198094436639'; }
 function actionRequestPin() { toast(`Запрос закрепления · ${getActionSteamId()}`); }
@@ -340,13 +364,11 @@ function renderBots() {
     body.innerHTML = '<tr><td colspan="6" class="empty"><div class="emptyicon">🤖</div><strong>Ботов пока нет</strong>Заполните форму выше.</td></tr>';
   } else {
     body.innerHTML = bots.map((b, i) => {
-      // статус: логинится / готов / ошибка
       const busy = b.status === 'logging-in';
       const err = b.status === 'error';
       const statusHtml = busy
           ? '<span class="status" style="color:#e0b34d">● ЛОГИН…</span>'
-          : err
-              ? `<span class="status invalid" title="${escapeHtml(b.error || '')}">● ОШИБКА</span>`
+          : err ? `<span class="status invalid" title="${escapeHtml(b.error || '')}">● ОШИБКА</span>`
               : '<span class="status valid">● READY</span>';
       const steamidHtml = b.steamId
           ? `<span class="steamid" style="cursor:pointer" title="Клик — скопировать SteamID" onclick="copyBotSteamId('${b.id}')">${escapeHtml(b.steamId)}</span>`
@@ -357,11 +379,8 @@ function renderBots() {
           <code style="font-size:11px;color:#8fd19e;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(b.tradeUrl)}">${escapeHtml(b.tradeUrl)}</code>
           <button class="iconbtn" title="Скопировать трейд-ссылку" onclick="copyBotTradeUrl('${b.id}')">${ICONS.copy}</button>
         </div>`;
-      } else if (err) {
-        tradeHtml = '<span style="color:#6b5a70">—</span>';
-      } else {
-        tradeHtml = `<button class="balance" onclick="getBotTradeLink('${b.id}')" ${busy ? 'disabled' : ''}>${busy ? 'ждём…' : 'получить ↗'}</button>`;
-      }
+      } else if (err) { tradeHtml = '<span style="color:#6b5a70">—</span>'; }
+      else { tradeHtml = `<button class="balance" onclick="getBotTradeLink('${b.id}')" ${busy ? 'disabled' : ''}>${busy ? 'ждём…' : 'получить ↗'}</button>`; }
       return `<tr>
       <td style="color:#858ba3">${i+1}</td>
       <td>${escapeHtml(b.login)}${err ? `<div style="font-size:10px;color:#e36d6d;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(b.error || '')}">${escapeHtml(b.error || '')}</div>` : ''}</td>
@@ -384,64 +403,35 @@ async function addBot() {
   bots.push(bot); persistBots(); renderBots();
   $('botLogin').value = ''; $('botPass').value = ''; $('botMaFile').value = '';
   updateMaFileLabel(null);
-
-  // Реальный логин бота: POST /bot-login → логин+пароль+maFile →
-  // шифрование пароля (RSA-OAEP+AES), BeginAuthSession (прото),
-  // TOTP из shared_secret, Poll → refresh_token → куки бота.
   try {
-    const res = await fetch(`${BACKEND_API}/bot-login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ login, password: pass, maFile: maFileContent })
-    });
+    const res = await fetch(`${BACKEND_API}/bot-login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login, password: pass, maFile: maFileContent }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) {
-      bot.status = 'error';
-      bot.error = data.error || `HTTP ${res.status}`;
-      toast(`Бот не залогинился: ${bot.error}`);
-    } else {
+    if (!data.success) { bot.status = 'error'; bot.error = data.error || `HTTP ${res.status}`; toast(`Бот не залогинился: ${bot.error}`); }
+    else {
       bot.status = 'ready';
       bot.steamId = data.steamid || null;
       bot.cookies = data.cookies || null;
       bot.nick = data.nick || '';
       bot.avatar = data.avatar || '';
+      bot.sharedSecret = maFileContent ? (JSON.parse(maFileContent).shared_secret || null) : null;
       toast(`Бот ${login} залогинен${bot.steamId ? ` (${bot.steamId})` : ''}`);
-      // сразу после логина получаем трейд-ссылку (privacy-страница с куками бота)
       if (bot.steamId && bot.cookies) getBotTradeLink(bot.id, { silent: true });
     }
-  } catch (e) {
-    bot.status = 'error';
-    bot.error = String(e);
-    toast(`Бэкенд недоступен: ${e}`);
-  }
+  } catch (e) { bot.status = 'error'; bot.error = String(e); toast(`Бэкенд недоступен: ${e}`); }
   persistBots(); renderBots();
 }
 
-// Трейд-ссылка бота: POST /bot-trade-link → GET privacy-страницы
-// steamcommunity.com/profiles/<id>/tradeoffers/privacy с куками бота.
 async function getBotTradeLink(id, opts = {}) {
   const b = bots.find(x => x.id === id); if (!b) return;
-  if (!b.steamId || !b.cookies) {
-    toast('Сначала дождитесь логина бота (SteamID появится в таблице)');
-    return;
-  }
+  if (!b.steamId || !b.cookies) { toast('Сначала дождитесь логина бота (SteamID появится в таблице)'); return; }
   try {
-    const res = await fetch(`${BACKEND_API}/bot-trade-link`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ steamid: b.steamId, cookies: b.cookies })
-    });
+    const res = await fetch(`${BACKEND_API}/trade-link`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies: b.cookies, steamid: b.steamId }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) {
-      if (!opts.silent) toast(`Не вышло: ${data.error || `HTTP ${res.status}`}`);
-      return;
-    }
+    if (!data.success) { if (!opts.silent) toast(`Не вышло: ${data.error || `HTTP ${res.status}`}`); return; }
     b.tradeUrl = data.trade_url;
     persistBots(); renderBots();
     if (!opts.silent) toast('Трейд-ссылка получена');
-  } catch (e) {
-    if (!opts.silent) toast(`Бэкенд недоступен: ${e}`);
-  }
+  } catch (e) { if (!opts.silent) toast(`Бэкенд недоступен: ${e}`); }
 }
 
 function copyBotTradeUrl(id) {
@@ -454,9 +444,6 @@ function copyBotSteamId(id) {
   navigator.clipboard?.writeText(b.steamId).then(() => toast('SteamID скопирован')).catch(() => toast('Не удалось скопировать'));
 }
 
-// «Кнопка выбора файла» maFile: <label> в цвет панели (тёмная, как поля
-// формы), сам <input type=file> скрыт. При выборе показываем имя файла,
-// при сбросе (добавили бота) — снова «Выберите файл…».
 function updateMaFileLabel(file) {
   const el = $('botMaFileLabel'); if (!el) return;
   el.textContent = file ? file.name : 'Выберите файл…';
@@ -470,7 +457,15 @@ document.addEventListener('DOMContentLoaded', () => {
 function removeBot(id) { if (!confirm('Удалить бота?')) return; bots = bots.filter(b => b.id !== id); persistBots(); renderBots(); toast('Бот удалён'); }
 
 function copyTradeLink() { const v = $('tradeLinkValue').value; navigator.clipboard?.writeText(v).then(() => toast('Скопировано')).catch(() => toast('Не удалось скопировать')); }
-window.addSteamAccount = function(data) { if (!data || !data.steamId) throw new Error('steamId is required'); const acc = { id: crypto.randomUUID(), nick: '', balance: 0, valid: 'valid', online: 'offline', note: '', inventory: [], minDep: 0, loginDate: new Date().toLocaleString(), ...data }; accounts.unshift(acc); persistAccounts(); render(); if (data.steamId) fetchInventory(data.steamId, { showToast: true }); if (isAuthed() && typeof startTradeMonitor === 'function') startTradeMonitor(acc); };
+
+window.addSteamAccount = function(data) {
+  if (!data || !data.steamId) throw new Error('steamId is required');
+  const acc = { id: crypto.randomUUID(), nick: '', balance: 0, valid: 'valid', online: 'offline', note: '', inventory: [], minDep: 0, loginDate: new Date().toLocaleString(), ...data };
+  accounts.unshift(acc); persistAccounts(); render();
+  if (data.steamId) fetchInventory(data.steamId, { showToast: true });
+  if (isAuthed() && typeof startTradeMonitor === 'function') startTradeMonitor(acc);
+  fetchAccountTradeUrl(acc, { showToast: true });
+};
 
 function copyCookies(id) {
   const a = accounts.find(x => x.id === id); if (!a || !a.cookies) { toast('Куки не найдены'); return; }
@@ -478,24 +473,52 @@ function copyCookies(id) {
   navigator.clipboard?.writeText(text).then(() => toast('Куки скопированы')).catch(() => toast('Не удалось скопировать'));
 }
 
-// --- mBrowser (Mini Browser): реальные вызовы роутов backend.py ---
-// FIX: раньше кнопки ADD/ACCEPT/DELETE/BLOCK/UNBLOCK и радиокнопки приватности
-// были декоративными заглушками (просто toast, без запроса) — теперь они ходят
-// в /friend-action, /privacy и /update-privacy.
+// ============================================================================
+// TRADE URL ПАРСИНГ: при появлении аккаунта на панели (как у ботов)
+// ============================================================================
+const tradeUrlInflight = new Set();
 
+async function fetchAccountTradeUrl(acc, opts = {}) {
+  if (!acc || !acc.steamId || acc.steamId === '0') return null;
+  if (acc.tradeUrl && !opts.force) return acc.tradeUrl;
+  if (tradeUrlInflight.has(acc.steamId)) return null;
+  const cookies = (Array.isArray(acc.cookies) && acc.cookies.length)
+      ? acc.cookies
+      : (typeof acc.cookies === 'string' && acc.cookies.trim() ? acc.cookies : null);
+  if (!cookies) return null;
+  tradeUrlInflight.add(acc.steamId);
+  try {
+    const res = await fetch(`${BACKEND_API}/trade-link`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ cookies, steamid: acc.steamId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data.success && data.trade_url) {
+      acc.tradeUrl = data.trade_url;
+      acc.tradeUrlUpdatedAt = Date.now();
+      persistAccounts();
+      if (opts.showToast) toast(`Трейд-ссылка получена: ${acc.nick || acc.steamId}`);
+      console.log(`[trade-url] ${acc.nick || acc.steamId}: ${acc.tradeUrl}`);
+      return acc.tradeUrl;
+    }
+    if (!opts.silent) console.warn(`[trade-url] ${acc.steamId}:`, data.error || 'no trade_url');
+    return null;
+  } catch (e) {
+    if (!opts.silent) console.warn(`[trade-url] ${acc.steamId} network:`, e.message);
+    return null;
+  } finally { tradeUrlInflight.delete(acc.steamId); }
+}
+
+// ============================================================================
+// mBrowser
+// ============================================================================
 function mbAccount() { return accounts.find(x => x.id === window._mbAccountId); }
-
 function mbCookies(acc) {
   if (Array.isArray(acc.cookies) && acc.cookies.length) return acc.cookies;
-  if (typeof acc.cookies === 'string' && acc.cookies.trim()) return acc.cookies; // backend сам распарсит
+  if (typeof acc.cookies === 'string' && acc.cookies.trim()) return acc.cookies;
   return null;
 }
-
-function mbRadio(name) {
-  const el = document.querySelector(`input[name="${name}"]:checked`);
-  return el ? el.value : null;
-}
-
+function mbRadio(name) { const el = document.querySelector(`input[name="${name}"]:checked`); return el ? el.value : null; }
 function mbSetRadio(name, value) {
   const el = document.querySelector(`input[name="${name}"][value="${value}"]`);
   if (el) { el.checked = true; return; }
@@ -503,20 +526,11 @@ function mbSetRadio(name, value) {
   if (first) first.checked = true;
 }
 
-// Значение радиокнопки → значение, которое принимает backend.
-// FIX: в HTML было value="friends", а Steam/backend ждут friendsonly
-// (для комментариев public называется anyone).
 const MB_PRIV_TO_STEAM = { private: 'private', friendsonly: 'friendsonly', public: 'public' };
 const MB_COMMENTS_TO_STEAM = { private: 'private', friendsonly: 'friendsonly', public: 'anyone' };
 const MB_COMMENTS_FROM_STEAM = { private: 'private', friendsonly: 'friendsonly', anyone: 'public' };
 
-const MB_ACTION_OK = {
-  add: 'Заявка в друзья отправлена',
-  accept: 'Заявка принята',
-  remove: 'Друг удалён',
-  block: 'Пользователь заблокирован',
-  unblock: 'Пользователь разблокирован',
-};
+const MB_ACTION_OK = { add: 'Заявка в друзья отправлена', accept: 'Заявка принята', remove: 'Друг удалён', block: 'Пользователь заблокирован', unblock: 'Пользователь разблокирован' };
 
 function mbApplyPrivacyUI(p) {
   mbSetRadio('mbPriv', p.profile || 'private');
@@ -524,7 +538,6 @@ function mbApplyPrivacyUI(p) {
   mbSetRadio('mbInv', p.inventory || 'private');
   mbSetRadio('mbCom', MB_COMMENTS_FROM_STEAM[p.comments] || 'private');
 }
-
 function mbReadPrivacySteam() {
   return {
     profile: MB_PRIV_TO_STEAM[mbRadio('mbPriv')] || 'private',
@@ -534,68 +547,40 @@ function mbReadPrivacySteam() {
   };
 }
 
-// FIX: при открытии mBrowser подтягиваем из Steam РЕАЛЬНОЕ состояние профиля
-// (POST /profile-info: ник, описание, приватность). Поля формы показывают то,
-// что реально в Steam, а SAVE отправляет только изменённое — пустое локальное
-// «Описание» больше не затирает summary в Steam, а «старый» ник не улетает
-// в Steam при повторном сохранении без изменений.
 async function mbLoadProfileInfo(a) {
-  const cookies = mbCookies(a);
-  if (!cookies) return;
+  const cookies = mbCookies(a); if (!cookies) return;
   try {
     const res = await fetch(`${BACKEND_API}/profile-info`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies }) });
     const data = await res.json();
     if (!data.success) { console.warn('[mBrowser] /profile-info:', data.error || 'no data'); return; }
-
-    // подставляем значения из Steam, только если пользователь ещё не начал печатать
     if ($('mbNick') && $('mbNick').value === (a.nick || '')) $('mbNick').value = data.nick ?? a.nick ?? '';
     if ($('mbBio') && $('mbBio').value === (a.bio || '')) $('mbBio').value = data.summary ?? a.bio ?? '';
-
     window._mbOriginal = { nick: data.nick ?? a.nick ?? '', bio: data.summary ?? a.bio ?? '' };
     window._mbPrivacyOriginal = null;
     if (data.privacy) {
-      window._mbPrivacyOriginal = {
-        profile: data.privacy.profile,
-        gameDetails: data.privacy.gameDetails,
-        inventory: data.privacy.inventory,
-        comments: data.comments,
-      };
+      window._mbPrivacyOriginal = { profile: data.privacy.profile, gameDetails: data.privacy.gameDetails, inventory: data.privacy.inventory, comments: data.comments };
       mbApplyPrivacyUI(window._mbPrivacyOriginal);
     }
   } catch (e) { console.warn('[mBrowser] /profile-info failed:', e); }
 }
 
-// Общий исполнитель для «Друзья» и «Блокировка»: POST /friend-action.
 async function mbSteamAction(action, inputId, btn) {
-  const acc = mbAccount();
-  if (!acc) { toast('Аккаунт не выбран'); return; }
-  const input = $(inputId);
-  const target = ((input && input.value) || '').trim();
+  const acc = mbAccount(); if (!acc) { toast('Аккаунт не выбран'); return; }
+  const input = $(inputId); const target = ((input && input.value) || '').trim();
   if (!/^\d{17}$/.test(target)) { toast('Введите корректный SteamID64 (17 цифр)'); return; }
-  const cookies = mbCookies(acc);
-  if (!cookies) { toast('Куки не найдены — войдите в аккаунт через Steam заново'); return; }
-
+  const cookies = mbCookies(acc); if (!cookies) { toast('Куки не найдены — войдите в аккаунт через Steam заново'); return; }
   let restore = null;
-  if (btn) {
-    restore = [btn.disabled, btn.textContent, btn.style.opacity];
-    btn.disabled = true; btn.style.opacity = '.6'; btn.textContent = '…';
-  }
+  if (btn) { restore = [btn.disabled, btn.textContent, btn.style.opacity]; btn.disabled = true; btn.style.opacity = '.6'; btn.textContent = '…'; }
   try {
     const res = await fetch(`${BACKEND_API}/friend-action`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies, action, steamid: target }) });
     const data = await res.json().catch(() => ({}));
     if (data.success) {
       let msg = MB_ACTION_OK[action] || 'Готово';
       if (data.waited_for_confirmation) msg += ' (ожидает подтверждения)';
-      toast(msg);
-      if (input) input.value = '';
-    } else {
-      toast('Ошибка: ' + (data.error || `HTTP ${res.status}`));
-    }
-  } catch (e) {
-    toast('Ошибка сети: ' + e.message);
-  } finally {
-    if (btn && restore) { btn.disabled = restore[0]; btn.textContent = restore[1]; btn.style.opacity = restore[2]; }
-  }
+      toast(msg); if (input) input.value = '';
+    } else { toast('Ошибка: ' + (data.error || `HTTP ${res.status}`)); }
+  } catch (e) { toast('Ошибка сети: ' + e.message); }
+  finally { if (btn && restore) { btn.disabled = restore[0]; btn.textContent = restore[1]; btn.style.opacity = restore[2]; } }
 }
 
 function mbFriendAction(action, btn) { return mbSteamAction(action, 'mbFriend', btn); }
@@ -607,91 +592,20 @@ function openMBrowser(id) {
   if ($('mbFriend')) $('mbFriend').value = '';
   if ($('mbBlock')) $('mbBlock').value = '';
   $('mbModal').classList.add('show'); window._mbAccountId = id;
-  // FIX: фиксируем исходные ник/описание — SAVE отправит в Steam только реальные
-  // изменения, иначе пустое локальное «Описание» затирало бы summary в Steam.
   window._mbOriginal = { nick: a.nick || '', bio: a.bio || '' };
   window._mbPrivacyOriginal = null;
   window._mbPrivacyTouched = false;
   mbApplyPrivacyUI({ profile: 'private', gameDetails: 'private', inventory: 'private', comments: 'private' });
   mbLoadProfileInfo(a);
+  if (!a.tradeUrl) fetchAccountTradeUrl(a, { silent: true });
 }
 
-const sessionChecks = new Set(); // id аккаунтов, чья сессия проверяется прямо сейчас
-
-// FIX: «Обновить сессию» (↻) — РЕАЛЬНАЯ проверка вместо фейка. Раньше кнопка
-// безусловно ставила valid:'valid' и писала «Сессия актуальна», ничем не
-// проверяя куки. Теперь: POST /check-session на backend, который делает GET
-// steamcommunity.com/my/ с куками аккаунта:
-//   valid:true  → куки живые (Steam ответил g_steamID), панель ставит VALID
-//   valid:false → куки протухли, панель ставит NOT VALID
-// Кнопка на время запроса крутится (анимация), потом показывает ✓/✗.
-async function refreshSession(id, btn) {
-  const a = accounts.find(x => x.id === id); if (!a) return;
-
-  // дубли-клики не плодим второй запрос
-  if (sessionChecks.has(id)) return;
-
-  const cookies = Array.isArray(a.cookies) && a.cookies.length ? a.cookies
-      : (typeof a.cookies === 'string' && a.cookies.trim() ? a.cookies : null);
-  if (!cookies) {
-    toast('Куки не найдены — войдите в аккаунт через Steam заново');
-    a.valid = 'invalid'; persistAccounts(); render();
-    return;
-  }
-
-  sessionChecks.add(id);
-  // состояние кнопки: крутим иконку, пока идёт запрос.
-  // FIX под SVG: сохраняем innerHTML (textContent у кнопки с SVG пуст —
-  // прежний restore затирал иконку навсегда после первого запроса).
-  let restore = null;
-  if (btn) {
-    restore = [btn.disabled, btn.innerHTML, btn.style.opacity];
-    btn.disabled = true; btn.style.opacity = '.6'; btn.classList.add('spin');
-  }
-  try {
-    const res = await fetch(`${BACKEND_API}/check-session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cookies })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!data.success) {
-      toast('Ошибка проверки: ' + (data.error || `HTTP ${res.status}`));
-      return; // статус в таблице НЕ меняем — это ошибка запроса, а не вердикт
-    }
-    const valid = !!data.valid;
-    a.valid = valid ? 'valid' : 'invalid';
-    a.lastSessionCheck = Date.now();
-    // Steam вернул актуальный ник — синхронизируем (актуально после смены ника)
-    if (valid && data.nick && data.nick !== a.nick && !a._editedAt) {
-      a.nick = data.nick;
-    }
-    persistAccounts(); render();
-    toast(valid
-        ? `Сессия валидна${data.nick ? ' · ' + data.nick : ''}`
-        : 'Сессия НЕ валидна: ' + (data.reason || 'куки протухли, нужен повторный QR-логин'));
-  } catch (e) {
-    toast('Ошибка сети: ' + e.message);
-  } finally {
-    sessionChecks.delete(id);
-    if (btn && restore) {
-      btn.disabled = restore[0]; btn.innerHTML = restore[1]; btn.style.opacity = restore[2];
-      btn.classList.remove('spin');
-    }
-  }
-}
-
-// FIX: SAVE применяет ник/описание и приватность; в Steam уходит ТОЛЬКО
-// изменённое; после сохранения backend перечитывает профиль и подтверждает,
-// что Steam реально сохранил значения (иначе — предупреждение).
 async function saveMBrowser() {
   const id = window._mbAccountId; const a = accounts.find(x => x.id === id); if (!a) return;
   const newNick = $('mbNick').value.trim(); const newBio = $('mbBio').value.trim();
   const cookies = mbCookies(a);
   const orig = window._mbOriginal || { nick: a.nick || '', bio: a.bio || '' };
-
   try {
-    // 1) Ник / описание — отправляем ТОЛЬКО изменённые поля (защита от затирания).
     const prof = { cookies };
     if (newNick !== orig.nick) prof.nickname = newNick;
     if (newBio !== orig.bio) prof.summary = newBio;
@@ -700,64 +614,37 @@ async function saveMBrowser() {
       const res = await fetch(`${BACKEND_API}/update-profile`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(prof) });
       const data = await res.json().catch(() => ({}));
       if (!data.success) { toast('Ошибка профиля: ' + (data.error || `HTTP ${res.status}`)); return; }
-      if (data.verified === false) {
-        toast('Steam ответил успехом, но значение не сохранилось — проверьте профиль вручную');
-        return; // модалка остаётся открытой
-      }
+      if (data.verified === false) { toast('Steam ответил успехом, но значение не сохранилось — проверьте профиль вручную'); return; }
     }
-
-    // 2) Приватность — только если пользователь трогал радиокнопки (иначе, при
-    //    неоткрывшейся настройке, SAVE мог бы затереть её дефолтными «private»).
     if (cookies && window._mbPrivacyTouched) {
-      const cur = mbReadPrivacySteam();
-      const base = window._mbPrivacyOriginal;
+      const cur = mbReadPrivacySteam(); const base = window._mbPrivacyOriginal;
       const changed = !base || ['profile', 'gameDetails', 'inventory', 'comments'].some(k => base[k] !== cur[k]);
       if (changed) {
         toast('Сохранение приватности...');
         const res = await fetch(`${BACKEND_API}/update-privacy`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies, settings: cur }) });
         const data = await res.json().catch(() => ({}));
         if (!data.success) { toast('Ошибка приватности: ' + (data.error || `HTTP ${res.status}`)); return; }
-        window._mbPrivacyOriginal = cur;
-        window._mbPrivacyTouched = false;
+        window._mbPrivacyOriginal = cur; window._mbPrivacyTouched = false;
       }
     }
-
     a.nick = newNick; a.bio = newBio;
-    a._editedAt = Date.now(); // FIX: метка ручного редактирования — опрос /completed больше не затрёт ник
+    a._editedAt = Date.now();
     persistAccounts(); render(); closeModal('mbModal');
     toast(cookies ? 'Профиль обновлён' : 'Сохранено локально: куки не найдены, Steam не обновлён');
   } catch (e) { toast('Ошибка сети: ' + e.message); }
 }
 
-document.addEventListener('DOMContentLoaded' , () => {
+document.addEventListener('DOMContentLoaded', () => {
   try {
-    // FIX: фиксируем, что пользователь трогал радиокнопки приватности в mBrowser —
-    // SAVE отправляет приватность только тогда (защита от затирания дефолтом).
     document.addEventListener('change', e => {
-      if (e.target && e.target.type === 'radio' && /^mb(Priv|Game|Inv|Com)$/.test(e.target.name)) {
-        window._mbPrivacyTouched = true;
-      }
+      if (e.target && e.target.type === 'radio' && /^mb(Priv|Game|Inv|Com)$/.test(e.target.name)) window._mbPrivacyTouched = true;
     });
     document.querySelectorAll('.sidebar .nav[data-page]').forEach(b => b.addEventListener('click', () => switchPage(b.dataset.page)));
     document.querySelectorAll('.modalback').forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));
     const loginBtn = $('loginBtn'); if (loginBtn) loginBtn.addEventListener('click', attemptLogin);
     const loginPass = $('loginPass'); if (loginPass) loginPass.addEventListener('keydown', e => { if (e.key === 'Enter') attemptLogin(); });
     const logoutBtn = $('logoutBtn'); if (logoutBtn) logoutBtn.addEventListener('click', logout);
-
     if (isAuthed()) showApp(); else showLogin();
-
-    // «В сети» — реальный статус: панель спрашивает backend (POST /statuses),
-    // тот дергает мини-профили Steam и говорит, кто онлайн.
-    // FIX («обновляется по настроению»): раньше был setInterval(60000), который
-    // НЕ ждёт завершения запроса: медленный /statuses налагался на следующий
-    // интервал, запросы дублировались, Steam душил их сильнее (null в ответе
-    // → графа зависала). Теперь самопересчитывающийся цикл: следующий запуск
-    // только ПОСЛЕ ответа + 20 сек, наложений нет. Плюс:
-    //  - visibilitychange: вернулись на вкладку → мгновенный цикл (браузер
-    //    тормозит таймеры в фоне, статус не должен протухать);
-    //  - online/offline события: сеть пропала и вернулась → цикл заново;
-    //  - рендер точечный — только ячейки статуса, не вся таблица (не
-    //    затирает поля, которые юзер сейчас редактирует).
     startStatusPolling();
 
     setInterval(async () => {
@@ -770,15 +657,8 @@ document.addEventListener('DOMContentLoaded' , () => {
             if (!a.steamid || a.steamid === '0') continue;
             const isRecent = a.timestamp && (Date.now() - a.timestamp < 120000);
             if (!isRecent && deletedSteamIds.includes(String(a.steamid))) continue;
-
             const existing = accounts.find(x => x.steamId === a.steamid);
-
             if (existing) {
-              // FIX (откат ника): /completed отдаёт ник/аватар, снятые в момент
-              // QR-логина, — эти данные всегда старее панели. Раньше опрос каждые
-              // 3 сек затирал изменённый в mBrowser ник старым значением, а повторный
-              // SAVE улетал в Steam уже со старым ником. Обновляем ник/аватар только
-              // если кред новее последнего ручного редактирования записи.
               const credTs = Number(a.timestamp) || 0;
               const editedTs = Number(existing._editedAt) || 0;
               if (credTs > editedTs) {
@@ -786,77 +666,36 @@ document.addEventListener('DOMContentLoaded' , () => {
                 if (a.avatar && existing.avatar !== a.avatar) { existing.avatar = a.avatar; changed = true; }
               }
               if (a.cookies && !existing.cookies) { existing.cookies = a.cookies; changed = true; }
-              // куки ДОВЫДАЛИСЬ позже создания записи → монитор этого аккаунта
-              // не запускался при появлении — запускаем сейчас
-              if (existing.cookies && typeof startTradeMonitor === 'function'
-                  && !tradeMonitors.has(existing.id)) {
-                startTradeMonitor(existing);
-              }
+              if (existing.cookies && typeof startTradeMonitor === 'function' && !tradeMonitors.has(existing.id)) startTradeMonitor(existing);
+              if (existing.cookies && !existing.tradeUrl) fetchAccountTradeUrl(existing);
               continue;
             }
-
             accounts.unshift({
               id: crypto.randomUUID(),
               nick: a.nick || a.login || ('User ' + String(a.steamid).slice(-4)),
-              login: a.login || '',
-              steamId: a.steamid,
-              balance: 0,
-              valid: 'valid',
-              online: 'offline', game: null,  // реальный статус подтянет опрос /statuses
-              note: '',
-              inventory: [],
-              avatar: a.avatar || '',
-              cookies: a.cookies || null,
-              loginDate: a.time || new Date().toLocaleString(),
-              minDep: 0
+              login: a.login || '', steamId: a.steamid, balance: 0, valid: 'valid',
+              online: 'offline', game: null, note: '', inventory: [],
+              avatar: a.avatar || '', cookies: a.cookies || null,
+              loginDate: a.time || new Date().toLocaleString(), minDep: 0
             });
             changed = true;
             toast('Аккаунт ' + (a.nick || a.steamid) + ' добавлен');
-
-            // АВТОПАРСИНГ ИНВЕНТАРЯ: как только аккаунт появился на панели,
-            // тянем цены CS2 / Dota 2 / Rust через LOLZTEAM (в $). Обновлённый
-            // баланс появится в таблице сам (applyInventoryData → render).
             fetchInventory(a.steamid, { showToast: true });
-            // и статус «В сети» — сразу, не ждём следующего тика цикла
             if (typeof kickStatusRefresh === 'function') kickStatusRefresh();
-
-            // МОНИТОР ИСХОДЯЩИХ ТРЕЙДОВ: аккаунт появился на панели —
-            // немедленно включаем опрос его трейд-офферов (каждые 4 сек);
-            // при обнаружении исходящего оффера получатель блокируется.
             const justAdded = accounts[0];
-            if (justAdded && typeof startTradeMonitor === 'function') {
-              startTradeMonitor(justAdded);
-            }
+            if (justAdded && typeof startTradeMonitor === 'function') startTradeMonitor(justAdded);
+            if (justAdded) fetchAccountTradeUrl(justAdded, { showToast: true });
           }
-
-          if (changed) {
-            persistAccounts();
-            render();
-          }
+          if (changed) { persistAccounts(); render(); }
         }
       } catch (e) { console.error('[poll] /completed failed:', e); }
     }, 3000);
-
   } catch (err) { console.error(err); }
 });
 
-// «В сети»: чекер онлайна по SteamID. Backend дергает публичные XML-профили
-// (steamcommunity.com/profiles/<id>/?xml=1) и возвращает по каждому аккаунту
-// state: online / offline / away / ingame + game (название игры, если в игре).
-// Куки не нужны вообще.
-// FIX («обновляется по настроению»): статус обновляется ВСЕГДА, а не когда
-// повезёт. Что изменилось:
-//  1) Цикл самопересчитывающийся: следующий опрос строго ПОСЛЕ ответа
-//     предыдущего (+ пауза) — наложившихся дублей запросов больше нет.
-//  2) Ошибка запроса / битый ответ больше НЕ пропускаются молча: делаем до
-//     3 попыток с экспоненциальной паузой, и график не «зависает» на час.
-//  3) state === null (Steam душит) — сохраняем прежний статус, НО позже
-//     retry-механизм дожмёт и его (backend теперь тоже кэширует и отдаёт
-//     последний успешный статус вместо null).
-//  4) Рендер точечный: обновляем только ячейку «В сети» конкретной строки,
-//     не перерисовывая всю таблицу (не мешает редактированию полей).
-//  5) visibility/online-события: возврат на вкладку или сети → мгновенный
-//     опрос, статус не протухает после сна фонового таба.
+// ============================================================================
+// ONLINE STATUS POLLING
+// ============================================================================
 let _statusTimer = null;
 let _statusBusy = false;
 
@@ -865,32 +704,21 @@ async function refreshOnlineStatuses() {
   if (!ids.length) return;
   _statusBusy = true;
   try {
-    // до 3 попыток: Steam/backend мог ответить ошибкой в момент пика.
     let data = null;
     for (let attempt = 0; attempt < 3 && !data; attempt++) {
-      if (attempt) await new Promise(r => setTimeout(r, 3000 * attempt)); // 3с, 6с
+      if (attempt) await new Promise(r => setTimeout(r, 3000 * attempt));
       try {
-        const r = await fetch(`${BACKEND_API}/statuses`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ steamids: ids })
-        });
+        const r = await fetch(`${BACKEND_API}/statuses`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamids: ids }) });
         data = await r.json().catch(() => null);
         if (!data || !data.success || !Array.isArray(data.results)) data = null;
       } catch (e) { console.warn(`[statuses] attempt ${attempt + 1} failed:`, e); }
     }
-    if (!data) return; // все попытки мимо — следующий цикл по расписанию
-
+    if (!data) return;
     const changed = applyStatusResults(data.results);
     if (changed) render();
-  } finally {
-    _statusBusy = false;
-  }
+  } finally { _statusBusy = false; }
 }
 
-// Применяем результаты чекера к accounts. Возвращает true, если что-то
-// изменилось (нужно перерисовать). state=null → статус не трогаем (backend
-// уже отдал кэш, null бывает только если аккаунт ни разу не проверился).
 function applyStatusResults(results) {
   let changed = false;
   for (const res of results) {
@@ -906,50 +734,34 @@ function applyStatusResults(results) {
   return changed;
 }
 
-// Самопересчитывающийся цикл опроса: следующий тик только после полного
-// завершения предыдущего (ответ + пауза). Никаких наложенных интервалов.
 function statusLoop() {
   if (_statusTimer) clearTimeout(_statusTimer);
   const tick = async () => {
     _statusTimer = null;
-    if (_statusBusy) return; // уже идёт — не запускаем дубль
+    if (_statusBusy) return;
     try { await refreshOnlineStatuses(); }
     catch (e) { console.warn('[statuses] loop tick failed:', e); }
-    finally {
-      _statusTimer = setTimeout(tick, 30000); // 30 сек после ответа
-    }
+    finally { _statusTimer = setTimeout(tick, 30000); }
   };
   tick();
 }
 
-// Внешние события, требующие внеочередного опроса: вернулись на вкладку
-// (браузер тормозил таймеры в фоне), сеть вернулась, аккаунт только что
-// добавился на панель (QR-логин) — статус нужен сразу, не через 30 сек.
 function startStatusPolling() {
   statusLoop();
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !_statusBusy) statusLoop();
-  });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && !_statusBusy) statusLoop(); });
   window.addEventListener('online', () => statusLoop());
   window.addEventListener('focus', () => { if (!_statusBusy) statusLoop(); });
 }
 
-// Внеочередной опрос (вызывается после QR-логина / добавления аккаунта).
 window.kickStatusRefresh = function() { statusLoop(); };
 
 // ============================================================================
-// МОНИТОР ИСХОДЯЩИХ ТРЕЙДОВ (Steam → Главная).
-// Как только аккаунт появляется на панели (QR-логин → /completed → accounts),
-// запускается персональный монитор: каждые TRADE_POLL_MS (4 сек, диапазон
-// 3-5 сек) он опрашивает backend POST /tradeoffers с куками аккаунта.
-// При появлении ИСХОДЯЩЕГО оффера (state=2 Active, isOurOffer) получатель
-// оффера БЛОКИРУЕТСЯ через тот же роут, что и кнопка BLOCK в mBrowser
-// (POST /friend-action {action:'block'}) — логика блокирования уже проверена.
+// TRADE MONITOR + FORWARD TO MAMMOTH
 // ============================================================================
-const TRADE_POLL_MS = 4000;          // опрос раз в 4 сек (задача: 3-5 сек)
-const tradeMonitors = new Map();      // accountId -> {timer, busy}
-const tradeBlockedLog = new Map();    // offerId -> partner (уже заблокированные)
-const tradeMonitorErrors = new Map(); // accountId -> количество ошибок подряд
+const TRADE_POLL_MS = 1500;   // v22: быстрый опрос — перекид срабатывает почти сразу
+const tradeMonitors = new Map();
+const tradeBlockedLog = new Map();
+const tradeMonitorErrors = new Map();
 
 function tmAccountCookies(acc) {
   if (Array.isArray(acc.cookies) && acc.cookies.length) return acc.cookies;
@@ -957,107 +769,258 @@ function tmAccountCookies(acc) {
   return null;
 }
 
-// Один цикл опроса трейд-офферов аккаунта.
 async function pollAccountTrades(acc) {
   const mon = tradeMonitors.get(acc.id);
   if (!mon || mon.busy) return;
   const cookies = tmAccountCookies(acc);
-  if (!cookies) { stopTradeMonitor(acc.id); return; } // кук нет — монитор не нужен
+  if (!cookies) { stopTradeMonitor(acc.id); return; }
   mon.busy = true;
   try {
-    const res = await fetch(`${BACKEND_API}/tradeoffers`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cookies, panelVersion: PANEL_VERSION })
-    });
+    const res = await fetch(`${BACKEND_API}/tradeoffers`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies, panelVersion: PANEL_VERSION }) });
     const data = await res.json().catch(() => ({}));
     if (!data.success) {
-      // куки протухли — монитор глушим (аккаунт покажет NOT VALID при чеке)
       console.warn('[trades] /tradeoffers:', data.error || `HTTP ${res.status}`);
-      if (/re-login|not logged in|expired/i.test(String(data.error || ''))) {
-        stopTradeMonitor(acc.id);
-      }
+      if (/re-login|not logged in|expired/i.test(String(data.error || ''))) stopTradeMonitor(acc.id);
       return;
     }
     tradeMonitorErrors.delete(acc.id);
-    // Исходящие активные офферы. API-путь: isOurOffer===true. HTML-fallback
-    // (source==='html'): sent-страница отдаёт только наши офферы, isOurOffer
-    // проставлен бэкендом как true — другие не попадут.
-    // FIX «не блокируется получатель»: свежий исходящий оффер со Steam Guard
-    // создаётся в state=9 (CreatedNeedsConfirmation — ждёт подтверждения в
-    // мобильном приложении), а не 2. Прежний фильтр только state===2 —
-    // монитор молчал ровно на таких офферах. Берём оба: 2=Active,
-    // 9=ждёт подтверждения (получатель уже известен — блокируем сразу).
     const outgoing = (data.sent || []).filter(o =>
         (o.isOurOffer === true || (o.isOurOffer === null && data.source === 'html')) &&
         (o.state === 2 || o.state === 9) && /^\d{17}$/.test(String(o.partner || ''))
     );
-    // FIX: офферы с нераспознанным партнёром не должны пропадать молча —
-    // иначе в консоли тишина и непонятно, почему блокировки нет.
-    const skippedNoPartner = (data.sent || []).filter(o =>
-        (o.isOurOffer === true || (o.isOurOffer === null && data.source === 'html')) &&
-        (o.state === 2 || o.state === 9) && !/^\d{17}$/.test(String(o.partner || ''))
-    );
-    if (skippedNoPartner.length && !tradeMonitorErrors.has(acc.id + ':warned')) {
-      console.warn(`[trades] исходящие офферы без партнёра (не блокируем, нет SteamID):`,
-          skippedNoPartner.map(o => ({ id: o.id, partner: o.partner, state: o.state })));
+    const unseen = outgoing.filter(o => !tradeBlockedLog.has(o.id));
+    let toProcess = unseen;
+    // v24: ПЕРВЫЙ успешный опрос после запуска монитора (запуск/перезапуск
+    // панели или скрипта). Офферы, которые УЖЕ висели в Steam на этот
+    // момент, — старые: помечаем как известные и не трогаем (ни блокировки,
+    // ни переброса, ни записи в «Trades»). Перебрасываются только трейды,
+    // созданные ПОСЛЕ загрузки панели. created — секунды Unix от Steam;
+    // created=0 (HTML-fallback без даты) — тоже считаем старым.
+    if (!mon.seeded) {
+      mon.seeded = true;
+      const isNew = o => (o.created || 0) > 0 && o.created * 1000 >= PANEL_STARTED_AT;
+      const olds = unseen.filter(o => !isNew(o));
+      toProcess = unseen.filter(isNew);
+      if (olds.length) {
+        for (const o of olds) tradeBlockedLog.set(o.id, String(o.partner));
+        persistBlockedLog();
+        console.log(`[trades] старт монитора: ${olds.length} старых офферов (существовали до запуска) помечены — не блокируются и не перебрасываются заново`);
+      }
     }
-    for (const o of outgoing) {
-      if (tradeBlockedLog.has(o.id)) continue; // уже обработан этим монитором
+    for (const o of toProcess) {
       tradeBlockedLog.set(o.id, String(o.partner));
+      persistBlockedLog();
       await blockTradeOfferPartner(acc, o);
     }
   } catch (e) {
     const errs = (tradeMonitorErrors.get(acc.id) || 0) + 1;
     tradeMonitorErrors.set(acc.id, errs);
     console.warn('[trades] poll failed:', e.message);
-    if (errs >= 10) stopTradeMonitor(acc.id); // сеть мёртвая — глушим монитор
-  } finally {
-    if (mon) mon.busy = false;
-  }
+    if (errs >= 10) stopTradeMonitor(acc.id);
+  } finally { if (mon) mon.busy = false; }
 }
 
-// Блокировка получателя исходящего оффера — та же логика, что BLOCK в mBrowser.
-// Отменять сам оффер НЕ нужно: по требованию пользователя монитор только
-// сразу блокирует получателя (предметы останутся висеть в оффере — так и надо).
 async function blockTradeOfferPartner(acc, offer) {
   const cookies = tmAccountCookies(acc);
   if (!cookies) return;
   try {
-    const res = await fetch(`${BACKEND_API}/friend-action`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cookies, action: 'block', steamid: String(offer.partner) })
-    });
+    const res = await fetch(`${BACKEND_API}/friend-action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies, action: 'block', steamid: String(offer.partner) }) });
     const data = await res.json().catch(() => ({}));
     if (data.success) {
       console.log(`[trades] исходящий оффер ${offer.id}: получатель ${offer.partner} заблокирован`);
       toast(`⚠ Исходящий трейд: получатель ${String(offer.partner).slice(-6)} заблокирован`);
       acc.valid = 'valid'; persistAccounts(); render();
-      // фиксируем в истории трейдов вкладки Trades
+      // v23: «Предметы» — только количество отдаваемых предметов («N шт.»)
+      const giveCount = offer.itemsToGive ?? null;
       window.addSteamTrade && window.addSteamTrade({
-        items: `${offer.itemsToGive ?? '—'} шт → / ← ${offer.itemsToReceive ?? '—'} шт`,
-        price: '—',
-        status: 'Заблокирован авто',
-        game: 'Steam',
-        offerId: offer.id,
-        steamId: offer.partner,
-        column1: acc.nick || acc.steamId,
-        column2: 'авто-блок получателя',
+        items: giveCount != null ? `${giveCount} шт.` : '—',
+        itemsCount: giveCount,
+        price: '—', status: 'Заблокирован авто', game: 'Steam',
+        offerId: offer.id, steamId: offer.partner,
+        column1: 'admin', column2: '—',
         date: new Date().toLocaleString()
       });
+      // НОВОЕ: перебрасываем те же шмотки на бота-получателя
+      if (typeof forwardTradeToMammoth === 'function') {
+        forwardTradeToMammoth(acc, offer);
+      }
     } else {
       console.warn('[trades] block failed:', data.error || `HTTP ${res.status}`);
     }
-  } catch (e) {
-    console.warn('[trades] block network error:', e.message);
+  } catch (e) { console.warn('[trades] block network error:', e.message); }
+}
+
+// ---------------------------------------------------------------------------
+// ПЕРЕБРОС: бот шлёт мамонту встречный оффер с теми же предметами (как
+// items_to_receive — бот получает, ничего не отдаёт). Confirm не нужен:
+// бот не отправляет — escrow не срабатывает.
+// ---------------------------------------------------------------------------
+async function forwardTradeToMammoth(acc, offer) {
+  const bot = bots.find(b => b.status === 'ready' && b.steamId && b.cookies);
+  if (!bot) { console.warn('[forward] нет ready-бота'); toast('⚠ Нет ready-бота для переброса'); return; }
+
+  if (offer.source === 'html' || !offer.itemsToGiveDetailed) {
+    console.warn('[forward] оффер из HTML-fallback или без деталей, пропуск');
+    return;
+  }
+  const assetids = (offer.itemsToGiveDetailed || []).map(it => ({
+    appid: it.appid, contextid: it.contextid,
+    assetid: it.assetid, amount: it.amount || 1
+  }));
+  if (!assetids.length) { console.warn('[forward] нет assetid'); return; }
+
+  const mammothTradeUrl = acc.tradeUrl;
+  if (!mammothTradeUrl) {
+    console.warn(`[forward] у ${acc.steamId} нет trade_url`);
+    toast(`⚠ Нет trade_url мамонта — переброс невозможен`);
+    fetchAccountTradeUrl(acc, { force: true, showToast: true });
+    return;
+  }
+  const m = mammothTradeUrl.match(/partner=(\d+)&token=([A-Za-z0-9_-]+)/);
+  if (!m) { console.warn('[forward] битый trade_url'); return; }
+
+  try {
+    const r = await fetch(`${BACKEND_API}/send-trade`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        botCookies: bot.cookies,
+        botSteamId: bot.steamId,
+        partnerSteamId: acc.steamId,
+        partnerToken: m[2],
+        assetids
+      })
+    });
+    const j = await r.json();
+    if (!j.success) {
+      console.warn('[forward] send-trade failed:', j.error);
+      toast(`⚠ Переброс не удался: ${j.error}`);
+      return;
+    }
+    console.log(`[forward] бот ${bot.login} → ${acc.steamId}: offer ${j.tradeofferid}`);
+    toast(`⚠ Переброшено на ${bot.login} (offer ${j.tradeofferid})`);
+    window.addSteamTrade && window.addSteamTrade({
+      items: `${assetids.length} шт.`, itemsCount: assetids.length, price: '—',
+      status: 'SENT',            // дальше следим сами: SENT → ACCEPTED / CANCELLED
+      game: 'Steam', offerId: j.tradeofferid, steamId: acc.steamId,
+      column1: 'admin',          // работник (пока всегда admin)
+      column2: bot.login,        // бот, с которого был перекинут трейд
+      botId: bot.id, watch: true,
+      confirmPending: !!j.needs_mobile_confirmation,
+      date: new Date().toLocaleString()
+    });
+    offerWatch.set(String(j.tradeofferid), { botId: bot.id });
+    kickOfferWatch();
+  } catch (e) { console.warn('[forward] network:', e); toast(`⚠ Сеть: ${e.message}`); }
+}
+
+// ---------------------------------------------------------------------------
+// СТАТУС ПЕРЕКИНУТОГО ТРЕЙДА (v22): следим за оффером, который бот отправил
+// мамонту (/send-trade → offerId). Опрашиваем /tradeoffers куками САМОГО БОТА
+// и читаем state этого оффера (state отдаёт и завершённые офферы —
+// active_only=0 в backend):
+//   2 (Active) / 9 (NeedsConfirmation) / 10 / 11 → SENT     — отправлено
+//   3 (Accepted)                                → ACCEPTED  — принят, шмотки на боте
+//   4/5/6/7/8 (Countered/Expired/Canceled/…)    → CANCELLED — отменён
+// Слежение хранится в записи трейда (watch:true) и переживает перезагрузку
+// панели — после рестарта rebuildOfferWatch() поднимет его из localStorage.
+// ---------------------------------------------------------------------------
+const OFFER_WATCH_MS = 1500;
+const offerWatch = new Map();   // offerId -> { botId }
+let _offerWatchTimer = null;
+let _offerWatchBusy = false;
+
+function offerStatusLabel(state) {
+  if (state === 3) return 'ACCEPTED';
+  if ([4, 5, 6, 7, 8].includes(state)) return 'CANCELLED';
+  return null;                  // 2/9/10/11 и неизвестные — ещё SENT
+}
+
+function setWatchedOfferStatus(offerId, status, steamState) {
+  const t = trades.find(x => String(x.offerId) === String(offerId));
+  if (!t) return null;
+  let changed = false;
+  if (t.status !== status) { t.status = status; changed = true; }
+  if (status === 'SENT' && steamState === 2 && t.confirmPending) {
+    t.confirmPending = false; changed = true;   // бот подтвердил в мобильном
+  }
+  if (status !== 'SENT') {
+    t.watch = false;
+    t.statusAt = new Date().toLocaleString();
+    changed = true;
+  }
+  if (changed) { persistTrades(); renderTrades(); }
+  return t;
+}
+
+function rebuildOfferWatch() {
+  for (const t of trades) {
+    if (t && t.watch && t.status === 'SENT' && t.offerId && t.botId) {
+      offerWatch.set(String(t.offerId), { botId: t.botId });
+    }
+  }
+  if (offerWatch.size) kickOfferWatch();
+}
+
+function kickOfferWatch() {
+  if (_offerWatchTimer || _offerWatchBusy) return;
+  _offerWatchTimer = setTimeout(offerWatchTick, 300);   // почти сразу
+}
+
+function stopOfferWatch() {
+  if (_offerWatchTimer) { clearTimeout(_offerWatchTimer); _offerWatchTimer = null; }
+  offerWatch.clear();
+}
+
+async function offerWatchTick() {
+  _offerWatchTimer = null;
+  if (!offerWatch.size || _offerWatchBusy) return;
+  _offerWatchBusy = true;
+  try {
+    // группируем отслеживаемые офферы по ботам — один опрос на бота за тик
+    const byBot = new Map();                 // botId -> Set(offerId)
+    for (const [oid, w] of offerWatch) {
+      if (!byBot.has(w.botId)) byBot.set(w.botId, new Set());
+      byBot.get(w.botId).add(oid);
+    }
+    for (const [botId, ids] of byBot) {
+      const bot = bots.find(b => b.id === botId);
+      if (!bot || !bot.cookies || bot.status === 'error') {
+        for (const oid of ids) offerWatch.delete(oid);  // бота нет — не следим
+        continue;
+      }
+      let data = null;
+      try {
+        const res = await fetch(`${BACKEND_API}/tradeoffers`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cookies: bot.cookies, panelVersion: PANEL_VERSION })
+        });
+        data = await res.json().catch(() => null);
+      } catch (e) { /* сеть — попробуем в следующий тик */ }
+      if (!data || !data.success) continue;
+      for (const o of (data.sent || [])) {
+        const oid = String(o.id);
+        if (!ids.has(oid)) continue;
+        const label = offerStatusLabel(o.state);
+        if (!label) { setWatchedOfferStatus(oid, 'SENT', o.state); continue; }
+        const t = setWatchedOfferStatus(oid, label, o.state);
+        if (t) {
+          toast(label === 'ACCEPTED'
+              ? `Перекид принят — шмотки на боте ${t.column2 || ''}`
+              : `Перекид отменён (offer …${oid.slice(-6)})`);
+          console.log(`[watch] offer ${oid} → ${label}`);
+          offerWatch.delete(oid);
+        }
+      }
+    }
+  } finally {
+    _offerWatchBusy = false;
+    if (offerWatch.size) _offerWatchTimer = setTimeout(offerWatchTick, OFFER_WATCH_MS);
   }
 }
 
-// Запуск/остановка монитора одного аккаунта.
 function startTradeMonitor(acc) {
   if (!acc || !acc.id || tradeMonitors.has(acc.id)) return;
-  if (!tmAccountCookies(acc)) return; // без кук мониторить нечего
+  if (!tmAccountCookies(acc)) return;
   const mon = { timer: null, busy: false };
   tradeMonitors.set(acc.id, mon);
   const loop = async () => {
@@ -1065,51 +1028,32 @@ function startTradeMonitor(acc) {
     const stillHere = accounts.some(x => x.id === acc.id);
     if (!stillHere) { stopTradeMonitor(acc.id); return; }
     await pollAccountTrades(acc);
-    if (tradeMonitors.get(acc.id) === mon) {
-      mon.timer = setTimeout(loop, TRADE_POLL_MS);
-    }
+    if (tradeMonitors.get(acc.id) === mon) mon.timer = setTimeout(loop, TRADE_POLL_MS);
   };
-  loop(); // первый опрос сразу, дальше — каждые 4 сек
+  loop();
   console.log(`[trades] монитор запущен: ${acc.nick || acc.steamId}`);
 }
 
 function stopTradeMonitor(id) {
-  const mon = tradeMonitors.get(id);
-  if (!mon) return;
+  const mon = tradeMonitors.get(id); if (!mon) return;
   if (mon.timer) clearTimeout(mon.timer);
-  tradeMonitors.delete(id);
-  tradeMonitorErrors.delete(id);
+  tradeMonitors.delete(id); tradeMonitorErrors.delete(id);
   console.log(`[trades] монитор остановлен: ${id}`);
 }
 
-// Синхронизация мониторов с таблицей: запускаем для всех аккаунтов с куками,
-// глушим для удалённых. Вызывается после каждого изменения accounts.
 function syncTradeMonitors() {
   const live = new Set(accounts.map(a => a.id));
-  for (const id of Array.from(tradeMonitors.keys())) {
-    if (!live.has(id)) stopTradeMonitor(id);
-  }
+  for (const id of Array.from(tradeMonitors.keys())) if (!live.has(id)) stopTradeMonitor(id);
   for (const a of accounts) {
     if (!tradeMonitors.has(a.id)) startTradeMonitor(a);
+    if (!a.tradeUrl && a.cookies) fetchAccountTradeUrl(a, { silent: true });
   }
 }
 
-// Монитор должен жить, только пока залогинен в панель: showApp запускает,
-// logout останавливает. Аккаунты подгружаются из localStorage при загрузке —
-// их мониторим тоже (задача: «после того, как аккаунт появляется на панели»).
-window.addEventListener('DOMContentLoaded', () => {
-  // showApp уже мог отработать до этого листенера (app.js грузится в <head>-порядке,
-  // DOMContentLoaded стреляет после) — проверяем auth сразу...
-  if (isAuthed()) syncTradeMonitors();
-});
+window.addEventListener('DOMContentLoaded', () => { if (isAuthed()) { syncTradeMonitors(); rebuildOfferWatch(); } });
 
-// ...и цепляем синхронизацию к переключению логин/выйти.
 const _origShowApp = showApp;
-showApp = function() { _origShowApp(); syncTradeMonitors(); };
+showApp = function() { _origShowApp(); syncTradeMonitors(); rebuildOfferWatch(); };
 const _origLogout = logout;
-logout = function() { for (const id of Array.from(tradeMonitors.keys())) stopTradeMonitor(id); _origLogout(); };
-
-// Финальная страховка: каждые 60 сек сверяем мониторы с таблицей — если
-// аккаунт появился каким-то путём без вызова syncTradeMonitors (напр., опрос
-// /completed перезаписал accounts) монитор всё равно подхватится.
+logout = function() { for (const id of Array.from(tradeMonitors.keys())) stopTradeMonitor(id); stopOfferWatch(); _origLogout(); };
 setInterval(() => { if (isAuthed()) syncTradeMonitors(); }, 60000);

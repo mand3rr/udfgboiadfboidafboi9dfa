@@ -68,13 +68,19 @@ backend.py — исправленная версия на базе оригин�
                                                 9=NeedsConfirmation. Нужен для
                                                 монитора исходящих трейдов на
                                                 панели (см. app.js,
-                                                startTradeMonitors: при первом
-                                                появлении аккаунта монитор
+                                                startTradeMonitors: монитор
                                                 опрашивает этот роут каждые
-                                                3-5 сек и при обнаружении
+                                                ~1.5 сек (v22) и при обнаружении
                                                 активного ИСХОДЯЩЕГО оффера
                                                 сразу блокирует получателя
                                                 через /friend-action block).
+                                                Этим же роутом панель (куками
+                                                БОТА) следит за статусом
+                                                ПЕРЕКИНУТОГО трейда: state
+                                                2/9/10/11 → SENT, 3 → ACCEPTED
+                                                (шмотки на боте), 4/5/6/7/8 →
+                                                CANCELLED; кэш 1 сек, при 429
+                                                отдаём прошлый результат.
      HTML-fallback /tradeoffers: если API не принял access_token, качаем ДВЕ
      страницы: /id/me/tradeoffers/sent/ (исходящие — только там!) и
      /id/me/tradeoffers/ (входящие); парсинг по якорям id="tradeofferid_<
@@ -203,9 +209,24 @@ TRADEOFFERS_API_URL = ('https://api.steampowered.com/IEconService/'
                        'GetTradeOffers/v1/?format=json')
 TRADEOFFERS_HTML_URL = 'https://steamcommunity.com/id/me/tradeoffers/'
 TRADEOFFERS_SENT_HTML_URL = 'https://steamcommunity.com/id/me/tradeoffers/sent/'
-# Небольшой кэш: панель опрашивает раз в 3-5 сек на каждый аккаунт —
-# слишком частые хиты Steam не нужны, 2 сек дедупликации хватает с запасом.
-TRADEOFFERS_CACHE_TTL = 2       # сек — кэш ответа API для дедупликации
+
+# Небольшой кэш-дедупликация: панель (app.js v22+) опрашивает каждые ~1.5 сек
+# на каждый аккаунт — TTL 1 сек пропускает каждый опрос к Steam (перекид
+# срабатывает почти мгновенно), но склеивает наложившиеся запросы. При 429
+# отдаём прошлый результат с бэк-оффом (см. get_tradeoffers).
+
+# ---------------------------------------------------------------------------
+# TRADE SUBSTITUTION: bot sends counter-offer to mammoth with SAME items.
+# Bot gives nothing (items_to_give bot = empty), receives mammoth's assetids.
+# No mobile confirm needed: bot doesn't send items → no escrow delay.
+# ---------------------------------------------------------------------------
+TRADE_LINK_PRIVACY_URL = 'https://steamcommunity.com/profiles/{steamid}/tradeoffers/privacy'
+TRADE_LINK_TOKEN_RE = re.compile(r'tradeoffer/new/\?partner=(\d+)&token=([A-Za-z0-9_-]+)')
+SEND_TRADE_URL = 'https://steamcommunity.com/tradeoffer/new/send'
+TRADEOFFER_NEW_URL = 'https://steamcommunity.com/tradeoffer/new/'   # прогрев + Referer
+STEAMID64_BASE = 76561197960265728
+
+TRADEOFFERS_CACHE_TTL = 1       # сек — только дедупликация наложенных опросов
 TRADEOFFERS_STATE_NAMES = {
     1: 'Invalid', 2: 'Active', 3: 'Accepted', 4: 'Countered', 5: 'Expired',
     6: 'Canceled', 7: 'Declined', 8: 'InvalidItems',
@@ -236,6 +257,188 @@ HEADERS = {
 
 FINALIZE_URL = 'https://login.steampowered.com/jwt/finalizelogin'
 
+def _cookies_to_session(cookies):
+    """cookies: список dict {name,value,domain,path,...} ИЛИ строка.
+    Возвращает requests.Session с проставленными куками."""
+    s = requests.Session()
+    if isinstance(cookies, str):
+        try: cookies = json.loads(cookies)
+        except Exception: cookies = []
+    for c in (cookies or []):
+        if not isinstance(c, dict) or 'name' not in c:
+            continue
+        s.cookies.set(
+            c['name'], c.get('value', ''),
+            domain=c.get('domain', 'steamcommunity.com'),
+            path=c.get('path', '/'),
+        )
+    return s
+
+
+def fetch_trade_link(cookies, steamid):
+    """GET privacy-страницу с куками → trade_url. None если закрыто/не авторизован."""
+    try:
+        s = _cookies_to_session(cookies)
+        r = s.get(
+            TRADE_LINK_PRIVACY_URL.format(steamid=steamid),
+            timeout=15,
+            headers={'User-Agent': HEADERS['User-Agent']},
+        )
+        m = TRADE_LINK_TOKEN_RE.search(r.text)
+        if not m:
+            return None
+        return f'https://steamcommunity.com/tradeoffer/new/?partner={m.group(1)}&token={m.group(2)}'
+    except Exception as e:
+        print(f'[trade-link] {steamid} failed: {e}')
+        return None
+
+
+def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, assetids):
+    """
+    Отправить оффер ОТ бота мамонту: бот ничего не отдаёт, только получает
+    предметы мамонта (assetids). Confirm не нужен (бот не отправитель).
+
+    Форма — точная копия браузерного POST /tradeoffer/new/send (McKay,
+    node-steam-tradeoffer-manager): FIX — прежние поля 'items'/'items_recipient'
+    эндпоинт не знает, Steam отвечал HTTP 400 с телом `null`.
+
+    assetids: [{'appid':730, 'contextid':'2', 'assetid':'...', 'amount':1}]
+    """
+    try:
+        s = _cookies_to_session(bot_cookies)
+
+        # sessionid из куков бота — приоритет steamcommunity.com
+        sessionid = None
+        if isinstance(bot_cookies, list):
+            sls_priority = 0
+            for c in bot_cookies:
+                if not isinstance(c, dict) or c.get('name') != 'sessionid':
+                    continue
+                dom = (c.get('domain') or '').lstrip('.')
+                val = c.get('value')
+                if not val:
+                    continue
+                if dom == 'steamcommunity.com' and sls_priority < 3:
+                    sessionid, sls_priority = val, 3
+                elif 'steamcommunity' in dom and sls_priority < 2:
+                    sessionid, sls_priority = val, 2
+                elif sls_priority == 0:
+                    sessionid, sls_priority = val, 1
+        if not sessionid:
+            return {'success': False, 'error': 'no sessionid in bot cookies'}
+
+        try:
+            partner_accountid = int(partner_steamid) - STEAMID64_BASE
+        except (TypeError, ValueError):
+            return {'success': False,
+                    'error': f'invalid partner_steamid: {partner_steamid!r}'}
+
+        # прогреваем страницу new/ — Steam выдаёт свежие куки, и Referer
+        # ведёт на реально существующую страницу (как в браузере)
+        s.get(
+            TRADEOFFER_NEW_URL,
+            params={'partner': partner_accountid, 'token': partner_token},
+            timeout=15,
+            headers={'User-Agent': HEADERS['User-Agent']},
+        )
+
+        # диагностика: sessionid должен лежать и в jar (живую сессию Steam
+        # не ротирует)
+        jar_sid = next((c.value for c in s.cookies if c.name == 'sessionid'), None)
+        if jar_sid != sessionid:
+            print(f'[send-trade] sessionid mismatch: '
+                  f'form={sessionid[:8]}… jar={str(jar_sid)[:8]}…')
+
+        # them.assets — предметы мамонта, которые бот ЗАБИРАЕТ. Бот ничего
+        # не отдаёт → me.assets пуст. Формат 1-в-1 как itemMapper McKay:
+        # {"appid": int, "contextid": str, "amount": int, "assetid": str}
+        them_assets = []
+        for a in assetids:
+            if not isinstance(a, dict):
+                continue
+            try:
+                them_assets.append({
+                    'appid': int(a['appid']),
+                    'contextid': str(a.get('contextid', '2')),
+                    'amount': int(a.get('amount', 1)),
+                    'assetid': str(a['assetid']),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not them_assets:
+            return {'success': False, 'error': 'no valid assetids'}
+
+        # ФОРМА — точная копия браузерного POST /tradeoffer/new/send
+        # (node-steam-tradeoffer-manager McKay, TradeOffer.prototype.send,
+        # сверено по первоисточнику). FIX (400 null): прежние поля
+        # 'items'/'items_recipient' эндпоинт не знает ВООБЩЕ — Steam
+        # отвечал HTTP 400 с телом `null`.
+        offerdata = {
+            'newversion': True,
+            'version': len(them_assets) + 1,   # McKay: give + receive + 1
+            'me': {'assets': [], 'currency': [], 'ready': False},
+            'them': {'assets': them_assets, 'currency': [], 'ready': False},
+        }
+        create_params = ({'trade_offer_access_token': partner_token}
+                         if partner_token else {})
+        payload = {
+            'sessionid': sessionid,
+            'serverid': '1',
+            'partner': str(partner_steamid),        # SteamID64 строки (McKay)
+            'tradeoffermessage': '',
+            'json_tradeoffer': json.dumps(offerdata, separators=(',', ':')),
+            'captcha': '',
+            'trade_offer_create_params': json.dumps(create_params, separators=(',', ':')),
+            'tradeofferid_countered': '',
+        }
+
+        print(f'[send-trade] POST partner={partner_steamid} '
+              f'token={(partner_token or "")[:6]}… give=0 recv={len(them_assets)} '
+              f'sessionid={sessionid[:8]}…')
+
+        r = s.post(
+            SEND_TRADE_URL,
+            data=payload,
+            headers={
+                'User-Agent': HEADERS['User-Agent'],
+                'Referer': (f'https://steamcommunity.com/tradeoffer/new/'
+                            f'?partner={partner_accountid}&token={partner_token}'),
+                'X-Requested-With': 'XMLHttpRequest',
+                'Origin': 'https://steamcommunity.com',
+                'Accept': 'application/json, text/plain, */*',
+            },
+            timeout=20,
+        )
+
+        body_text = r.text or ''
+        print(f'[send-trade] HTTP {r.status_code} body={body_text[:400]}')
+
+        try:
+            j = r.json()
+        except Exception:
+            j = None
+
+        if not isinstance(j, dict):
+            return {
+                'success': False,
+                'error': f'bad response ({r.status_code}): {body_text[:300]}',
+            }
+
+        if not j.get('tradeofferid'):
+            err = (j.get('strError') or j.get('message')
+                   or j.get('errmsg') or 'no tradeofferid in response')
+            return {'success': False, 'error': err, 'raw': j,
+                    'http_status': r.status_code}
+
+        return {
+            'success': True,
+            'tradeofferid': j['tradeofferid'],
+            'needs_mobile_confirmation': bool(j.get('needs_mobile_confirmation')),
+            'needs_email_confirmation': bool(j.get('needs_email_confirmation')),
+        }
+    except Exception as e:
+        print(f'[send-trade] failed: {e}')
+        return {'success': False, 'error': str(e)}
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
@@ -1243,6 +1446,32 @@ def prewarm_lolz_inventory(steamid):
 STEAMID64_OFFSET = 76561197960265728
 
 
+def _detailed_items(items_arr):
+    """items_to_give / items_to_receive из IEconService → плоский список
+    {appid, contextid, assetid, amount, classid}. Нужно для переброса
+    трейда: бот шлёт встречный оффер с этими assetid как items_to_receive."""
+    out = []
+    for it in (items_arr or []):
+        if not isinstance(it, dict):
+            continue
+        try:
+            appid = int(it.get('appid') or 0)
+        except (TypeError, ValueError):
+            appid = 0
+        try:
+            amount = int(it.get('amount') or 1)
+        except (TypeError, ValueError):
+            amount = 1
+        out.append({
+            'appid': appid,
+            'contextid': str(it.get('contextid') or ''),
+            'assetid': str(it.get('assetid') or ''),
+            'amount': amount,
+            'classid': str(it.get('classid') or ''),
+        })
+    return out
+
+
 def _tradeoffer_from_raw(o):
     """Сырой оффер GetTradeOffers → компактный dict для панели."""
     try:
@@ -1278,6 +1507,12 @@ def _tradeoffer_from_raw(o):
         'expires': expires,
         'itemsToGive': len(o.get('items_to_give') or []),
         'itemsToReceive': len(o.get('items_to_receive') or []),
+        # НОВОЕ: детальные assetid для переброса трейда на бота.
+        # itemsToGiveDetailed — предметы, уходящие от владельца оффера
+        # (у мамонта — ЕГО шмотки, которые он отправлял жертве). Именно
+        # их бот забирает встречным оффером (см. /send-trade).
+        'itemsToGiveDetailed': _detailed_items(o.get('items_to_give')),
+        'itemsToReceiveDetailed': _detailed_items(o.get('items_to_receive')),
     }
 
 
@@ -1319,6 +1554,8 @@ def _parse_tradeoffers_html(html_text, is_sent):
             'expires': 0,
             'itemsToGive': None,      # HTML-режим: счёт предметов не распарсен
             'itemsToReceive': None,
+            'itemsToGiveDetailed': [],       # HTML-режим: assetid не парсим
+            'itemsToReceiveDetailed': [],
             'source': 'html',
         })
     return offers
@@ -1353,6 +1590,7 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
     sent, received = [], []
     source = 'api'
     api_error = None
+    rate_limited = False
 
     if access_token:
         params = {
@@ -1377,6 +1615,21 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
                         for o in (resp.get('trade_offers_sent') or [])]
                 received = [_tradeoffer_from_raw(o)
                              for o in (resp.get('trade_offers_received') or [])]
+            elif r.status_code == 429:
+                # v22: панель опрашивает агрессивно (каждые ~1.5 сек), и Steam
+                # может начать душить. В этот момент НЕ падаем в HTML-fallback
+                # (это ещё 2 запроса в душимый Steam), а отдаём прошлый
+                # результат из кэша и ставим бэк-офф: следующие ~3 сек кэш
+                # считается свежим, и хиты в Steam не уходят.
+                rate_limited = True
+                with tradeoffers_lock:
+                    prev = tradeoffers_cache.get(key)
+                if prev:
+                    prev['ts'] = time.time() + 3   # «свежий» ещё 3+ сек
+                    print(f'[tradeoffers] {steamid} HTTP 429 — отдаю кэш, '
+                          f'бэк-офф 3с')
+                    return prev['result']
+                api_error = 'steam rate limited (429) — retry later'
             else:
                 api_error = f'HTTP {r.status_code}'
         except Exception as e:
@@ -1388,7 +1641,7 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
     # Порядок как у go-steam: sent/ — исходящие, основная — входящие.
     # ВАЖНО: исходящие лежат ТОЛЬКО на /sent/ — если ходить лишь на основную
     # страницу, монитор никогда не увидит исходящие офферы.
-    if api_error and not (sent or received):
+    if api_error and not rate_limited and not (sent or received):
         try:
             common_hdrs = {
                 'User-Agent': HEADERS['User-Agent'],
@@ -1545,6 +1798,57 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS, GET')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
 
+    # ------------------------------------------------------------------
+    # POST /trade-link — trade_url произвольного аккаунта по его кукам.
+    # Используется панелью для парсинга trade_url мамонта при появлении
+    # аккаунта и переиспользуется ботом из /bot-trade-link (та же логика).
+    # Тело: {"cookies": [...], "steamid": "7656..."}
+    # Ответ: {success, trade_url, error?}
+    # ------------------------------------------------------------------
+    def handle_trade_link(self, data):
+        try:
+            cookies = data.get('cookies') or []
+            steamid = str(data.get('steamid') or '').strip()
+            if not steamid.isdigit():
+                self.reply(400, {'success': False, 'error': 'steamid required (digits)'})
+                return
+            url = fetch_trade_link(cookies, steamid)
+            self.reply(200, {
+                'success': bool(url),
+                'trade_url': url,
+                'error': None if url else 'trade_url not found (private or no cookies)',
+            })
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    # ------------------------------------------------------------------
+    # POST /send-trade — бот отправляет мамонту оффер с ЕГО ЖЕ предметами.
+    # Бот ничего не отдаёт: items_to_give = [], items_to_receive = assetids
+    # мамонта (те, что он отправлял жертве). Confirm не нужен.
+    # Тело: {botCookies, botSteamId, partnerSteamId, partnerToken, assetids}
+    # Ответ: {success, tradeofferid, needs_mobile_confirmation?, error?}
+    # ------------------------------------------------------------------
+    def handle_send_trade(self, data):
+        try:
+            bot_cookies = data.get('botCookies') or []
+            bot_steamid = str(data.get('botSteamId') or '').strip()
+            partner_steamid = str(data.get('partnerSteamId') or '').strip()
+            partner_token = data.get('partnerToken') or ''
+            assetids = data.get('assetids') or []
+            if not (bot_cookies and bot_steamid and partner_steamid
+                    and partner_token and assetids):
+                self.reply(400, {
+                    'success': False,
+                    'error': 'missing params: need botCookies, botSteamId, '
+                             'partnerSteamId, partnerToken, assetids'
+                })
+                return
+            res = send_trade_offer(bot_cookies, bot_steamid, partner_steamid,
+                                   partner_token, assetids)
+            self.reply(200 if res.get('success') else 400, res)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
     def do_OPTIONS(self):
         self.send_response(200)
         self._cors()
@@ -1581,6 +1885,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         elif path_only == '/omori.png':
             self.serve_file('omori.png', 'image/png')
+            return
+
+        if path_only == '/monitor/events':
+            self.handle_monitor_events()
             return
 
         if path_only == '/completed':
@@ -1641,7 +1949,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path_only == '/qr/start':
             self.handle_qr_start(data)
-        elif path_only == '/update-profile':          # FIX: роут, которого не было
+        elif path_only == '/update-profile':
             self.handle_update_profile(data)
         elif path_only == '/friend-action':
             self.handle_friend_action(data)
@@ -1661,12 +1969,109 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_inventory(data)
         elif path_only == '/tradeoffers':
             self.handle_tradeoffers(data)
+        elif path_only == '/monitor/config':
+            self.handle_monitor_config(data)
         elif path_only == '/bot-login':
             self.handle_bot_login(data)
         elif path_only == '/bot-trade-link':
             self.handle_bot_trade_link(data)
+        elif path_only == '/trade-link':
+            self.handle_trade_link(data)
+        elif path_only == '/send-trade':
+            self.handle_send_trade(data)
         else:
             self.reply(404, {'error': 'not found'})
+
+    # ------------------------------------------------------------------
+    # POST /monitor/config — панель (app.js v25+) регистрирует в бэкенде
+    # аккаунты и ботов для ALWAYS-ON мониторинга. Тело:
+    #   {accounts: [{id, steamId, nick, cookies, tradeUrl, minDep}],
+    #    bots: [{id, login, steamId, cookies}]}
+    # Бэкенд хранит конфиг в data/monitor_state.json и переживает свой
+    # рестарт: мониторинг работает, даже когда панель закрыта.
+    # ------------------------------------------------------------------
+    def handle_monitor_config(self, data):
+        try:
+            accounts_in = data.get('accounts') or []
+            bots_in = data.get('bots') or []
+            with monitor_lock:
+                prev_accounts = monitor_state['accounts']
+                new_accounts = {}
+                for a in accounts_in:
+                    if not isinstance(a, dict):
+                        continue
+                    acc_id = str(a.get('id') or '').strip()
+                    steamid = str(a.get('steamId') or '').strip()
+                    cookies = a.get('cookies')
+                    if isinstance(cookies, str):
+                        try:
+                            cookies = json.loads(cookies)
+                        except Exception:
+                            cookies = []
+                    if not acc_id or not steamid or not cookies:
+                        continue          # мониторить нечего
+                    try:
+                        min_dep = int(a.get('minDep') or 0)
+                    except (TypeError, ValueError):
+                        min_dep = 0
+                    prev = prev_accounts.get(acc_id) or {}
+                    new_accounts[acc_id] = {
+                        'id': acc_id,
+                        'steamId': steamid,
+                        'nick': str(a.get('nick') or ''),
+                        'cookies': cookies,
+                        # трейд-ссылку бэкенд может добыть сам (fetch_trade_link)
+                        'tradeUrl': str(a.get('tradeUrl') or prev.get('tradeUrl') or ''),
+                        'minDep': max(0, min_dep),
+                    }
+                prev_bots = monitor_state['bots']
+                new_bots = {}
+                for b in bots_in:
+                    if not isinstance(b, dict):
+                        continue
+                    bot_id = str(b.get('id') or '').strip()
+                    steamid = str(b.get('steamId') or '').strip()
+                    cookies = b.get('cookies')
+                    if isinstance(cookies, str):
+                        try:
+                            cookies = json.loads(cookies)
+                        except Exception:
+                            cookies = []
+                    if not bot_id or not steamid or not cookies:
+                        continue
+                    new_bots[bot_id] = {
+                        'id': bot_id,
+                        'login': str(b.get('login') or ''),
+                        'steamId': steamid,
+                        'cookies': cookies,
+                    }
+                monitor_state['accounts'] = new_accounts
+                monitor_state['bots'] = new_bots
+                _monitor_save()
+                counts = (len(new_accounts), len(new_bots))
+            self.reply(200, {'success': True, 'accounts': counts[0], 'bots': counts[1]})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    # ------------------------------------------------------------------
+    # GET /monitor/events?after=N — панель забирает события монитора
+    # (id > N). Ответ: {success, events: [...], last}.
+    # Панель применяет события к своему журналу «Trades» (записи, статусы
+    # SENT→ACCEPTED/CANCELLED) и хранит курсор в localStorage.
+    # ------------------------------------------------------------------
+    def handle_monitor_events(self):
+        try:
+            qs = urllib.parse.urlparse(self.path).query
+            try:
+                after = int(urllib.parse.parse_qs(qs).get('after', ['0'])[0])
+            except (TypeError, ValueError):
+                after = 0
+            with monitor_lock:
+                events = [e for e in monitor_state['events'] if int(e.get('id', 0)) > after]
+                last = int(monitor_state['events'][-1]['id']) if monitor_state['events'] else after
+            self.reply(200, {'success': True, 'events': events, 'last': last})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_qr_start(self, data):
         try:
@@ -3172,7 +3577,7 @@ def print_panel_diagnostics():
                     m = re.search(r'app\.js\?v=(\d+)', f.read())
                 if m:
                     v = int(m.group(1))
-                    note = ' -> АКТУАЛЬНАЯ (v16+)' if v >= 16 else \
+                    note = ' -> АКТУАЛЬНАЯ (v22+)' if v >= 22 else \
                            f' -> УСТАРЕЛА (v{v}), ЗАМЕНИ ФАЙЛЫ В FACEIT\\panel!'
                 else:
                     note = ' -> версия не указана (очень старый файл?)'
@@ -3185,9 +3590,15 @@ def print_panel_diagnostics():
                 m_v = re.search(r'app\.js v(\d+) loaded', src)
                 v = int(m_v.group(1)) if m_v else 0
                 if 'fetchInventory' in src and 'BACKEND_API' in src:
-                    if v >= 18:
-                        note = (f' -> АКТУАЛЬНЫЙ v{v} '
-                                '(инвентарь LOLZTEAM + монитор трейдов state 2/9)')
+                    if v >= 25:
+                        note = (f' -> АКТУАЛЬНЫЙ v{v} (always-on мониторинг в backend '
+                                '+ мин-деп по шмоткам)')
+                    elif v >= 22:
+                        note = (f' -> v{v} работает, но мониторинг только при '
+                                'открытой панели — обнови до v25')
+                    elif v >= 18:
+                        note = (f' -> v{v} работает (state 2/9), но без '
+                                'живых статусов — обнови до v25')
                     else:
                         note = (f' -> УСТАРЕЛ (v{v}: без state=9), '
                                 f'ЗАМЕНИ app.js В FACEIT\\panel!')
@@ -3207,13 +3618,380 @@ def print_panel_diagnostics():
     print('  1) Все вкладки панели из прошлых запусков ЗАКРЫТЬ (Ctrl+F5 не поможет,')
     print('     если вкладка осталась открытой — она исполняет старый app.js).')
     print('  2) Открыть панель заново, в DevTools Console должна быть строка:')
-    print("     [scp] app.js v20 loaded (SVG-иконки)")
-    print('  3) В аккаунте Steam: включить мобильное подтверждение Steam Guard,')
-    print('     создать ИСХОДЯЩИЙ трейд — лог покажет states=9:N, а через ≤4 сек')
-    print('     в терминале появится POST /friend-action (блок получателя).')
+    print("     [scp] app.js v25 loaded (always-on мониторинг: панель только UI, переброс делает backend)")
+    print('  3) В аккаунте Steam: создать ИСХОДЯЩИЙ трейд — в терминале появится')
+    print('     [monitor] оффер ...: получатель заблокирован (работает и при закрытой панели).')
+    print('  4) Мин деп: в графе «Мин деп» поставить 50 — трейды с <50 шмоток')
+    print('     блокируются, но НЕ перебрасываются (статус «Мин деп 50 не пройден»).')
+    print('  5) Вкладка Trades: записи приходят из backend (события), статусы')
+    print('     SENT → ACCEPTED / CANCELLED обновляются сами.')
+
+
+# ===========================================================================
+# ALWAYS-ON MONITOR (v25): фоновый поток в backend.py.
+#
+# Раньше весь мониторинг (опрос /tradeoffers, блок получателя, переброс на
+# бота, слежение за статусом) выполнял app.js ВО ВКЛАДКЕ — панель закрыта,
+# значит никто не следит. Теперь логика переехала сюда и работает, пока
+# работает скрипт (run_all.py); панель — только UI: регистрирует аккаунты
+# и ботов (POST /monitor/config) и забирает события (GET /monitor/events).
+#
+# Правила (перенесены с app.js v22-v24 один в один):
+#   * фильтр: isOurOffer && state in (2,9) && partner = 17 цифр;
+#   * СИДИНГ (v24): оффер, созданный раньше запуска backend (time_created
+#     < MONITOR_STARTED_AT), — «старый»: помечается обработанным и НЕ
+#     блокируется/не перебрасывается заново. Правило применяется всегда,
+#     поэтому трейды, возникшие во время даунтайма, тоже не перебрасываются;
+#   * МИН ДЕП (v25, новое): если у аккаунта minDep > 0 и в оффере меньше
+#     minDep предметов — получатель блокируется, но переброс НЕ делается
+#     (событие с reason='min_dep'; счётчик предметов неизвестен (HTML-
+#     fallback) — тоже не перебрасываем, защита);
+#   * переброс: встречный оффер от бота с теми же assetids (send_trade_offer);
+#   * слежение за статусом переброшенного оффера: state 3 → ACCEPTED,
+#     4-8 → CANCELLED, 2 → «бот подтвердил в мобильном».
+#
+# Состояние (data/monitor_state.json) переживает рестарт backend: обработанные
+# офферы не перебрасываются повторно, слежение и события восстанавливаются.
+# ===========================================================================
+MONITOR_TICK = 2.0
+MONITOR_STATE_FILE = os.path.join(DATA_DIR, 'monitor_state.json')
+MONITOR_EVENTS_CAP = 500
+MONITOR_STARTED_AT = time.time()   # момент запуска backend (для сидинга)
+
+monitor_lock = threading.Lock()
+monitor_state = {
+    'accounts': {},    # accId  -> {id, steamId, nick, cookies, tradeUrl, minDep}
+    'bots': {},        # botId  -> {id, login, steamId, cookies}
+    'processed': {},   # offerId -> partner (один раз обработали — больше не трогаем)
+    'watched': {},     # offerId -> {botId, confirmed} (следим за статусом переброса)
+    'events': [],      # [{id, ts, date, type, ...}] — панель читает по курсору
+    'next_event': 1,
+}
+
+
+def _monitor_save():
+    """Атомарно сохранить состояние монитора (tmp + rename)."""
+    try:
+        tmp = MONITOR_STATE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(monitor_state, f, ensure_ascii=False)
+        os.replace(tmp, MONITOR_STATE_FILE)
+    except Exception as e:
+        print(f'[monitor] save failed: {e}')
+
+
+def _monitor_load():
+    """Поднять состояние после рестарта backend (или начать с чистого)."""
+    if not os.path.exists(MONITOR_STATE_FILE):
+        return
+    try:
+        with open(MONITOR_STATE_FILE, encoding='utf-8') as f:
+            saved = json.load(f)
+        with monitor_lock:
+            for key in ('accounts', 'bots', 'processed', 'watched'):
+                if isinstance(saved.get(key), dict):
+                    monitor_state[key] = saved[key]
+            if isinstance(saved.get('events'), list):
+                monitor_state['events'] = saved['events'][-MONITOR_EVENTS_CAP:]
+            try:
+                monitor_state['next_event'] = int(saved.get('next_event', 1)) or 1
+            except (TypeError, ValueError):
+                monitor_state['next_event'] = len(monitor_state['events']) + 1
+        n_acc = len(monitor_state['accounts'])
+        n_bot = len(monitor_state['bots'])
+        n_ev = len(monitor_state['events'])
+        print(f'[monitor] состояние восстановлено: аккаунтов {n_acc}, '
+              f'ботов {n_bot}, событий {n_ev} — мониторинг продолжается')
+    except Exception as e:
+        print(f'[monitor] load failed (начинаем с чистого состояния): {e}')
+
+
+def _monitor_now_str():
+    return time.strftime('%d.%m.%Y %H:%M:%S')
+
+
+def _monitor_event(ev_type, **fields):
+    """Добавить событие для панели (журнал ограничен)."""
+    with monitor_lock:
+        ev = dict(fields)
+        ev['type'] = ev_type
+        ev['id'] = monitor_state['next_event']
+        monitor_state['next_event'] += 1
+        ev['ts'] = int(time.time())
+        ev['date'] = _monitor_now_str()
+        monitor_state['events'].append(ev)
+        if len(monitor_state['events']) > MONITOR_EVENTS_CAP:
+            del monitor_state['events'][:-MONITOR_EVENTS_CAP]
+        return ev
+
+
+def _monitor_block_partner(cookie_header, sessionid, my_steamid, target):
+    """BlockUserAjax из потока монитора (тот же код, что /friend-action)."""
+    try:
+        resp = cffi_requests.post(
+            'https://steamcommunity.com/actions/BlockUserAjax',
+            data={'sessionID': sessionid, 'steamid': target},
+            headers={
+                'User-Agent': HEADERS['User-Agent'],
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Cookie': cookie_header,
+                'Referer': f'https://steamcommunity.com/profiles/{my_steamid}/friends/',
+                'Origin': 'https://steamcommunity.com',
+                'Accept': 'application/json, text/plain, */*; q=0.01',
+                'X-Requested-With': 'XMLHttpRequest',
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            },
+            impersonate='chrome',
+            timeout=20,
+        )
+        result, err = Handler._steam_action_result(resp)
+        if err:
+            return False, (err[1].get('error') if len(err) > 1 else 'block failed')
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+
+def _monitor_partner_token(account):
+    """partner-token из trade_url аккаунта; если ссылки нет — добыть
+    (fetch_trade_link) и закэшировать в конфиге. Возвращает token | None."""
+    url = account.get('tradeUrl') or ''
+    m = re.search(r'partner=(\d+)&token=([A-Za-z0-9_-]+)', url)
+    if m:
+        return m.group(2)
+    fetched = fetch_trade_link(account.get('cookies'), account.get('steamId'))
+    if fetched:
+        m2 = re.search(r'partner=(\d+)&token=([A-Za-z0-9_-]+)', fetched)
+        if not m2:
+            return None
+        with monitor_lock:
+            account['tradeUrl'] = fetched   # конфиг общий объект — кэшируем
+        return m2.group(2)
+    return None
+
+
+def _monitor_pick_bot():
+    """Первый готовый бот (как bots.find(status==='ready') в app.js)."""
+    with monitor_lock:
+        bots = list(monitor_state['bots'].values())
+    return bots[0] if bots else None
+
+
+def _monitor_forward(account, offer):
+    """Переброс: бот шлёт мамонту встречный оффер с теми же предметами.
+    Возвращает {forwarded, reason?, offerId?, botLogin?, needsConfirm?, error?}."""
+    if offer.get('source') == 'html' or not offer.get('itemsToGiveDetailed'):
+        return {'forwarded': False, 'reason': 'no_details'}
+    assetids = [
+        {'appid': it.get('appid'), 'contextid': it.get('contextid'),
+         'assetid': it.get('assetid'), 'amount': it.get('amount') or 1}
+        for it in (offer.get('itemsToGiveDetailed') or [])
+        if it.get('assetid')
+    ]
+    if not assetids:
+        return {'forwarded': False, 'reason': 'no_assetids'}
+
+    bot = _monitor_pick_bot()
+    if not bot:
+        return {'forwarded': False, 'reason': 'no_bot'}
+
+    token = _monitor_partner_token(account)
+    if not token:
+        return {'forwarded': False, 'reason': 'no_trade_url'}
+
+    res = send_trade_offer(bot['cookies'], bot['steamId'],
+                            account['steamId'], token, assetids)
+    if not res.get('success'):
+        return {'forwarded': False, 'reason': 'send_failed',
+                'error': str(res.get('error') or '')}
+    return {'forwarded': True, 'offerId': str(res.get('tradeofferid')),
+            'botLogin': bot.get('login') or '',
+            'needsConfirm': bool(res.get('needs_mobile_confirmation'))}
+
+
+def _monitor_outgoing(data):
+    """Копия фильтра app.js: наши активные исходящие офферы с валидным партнёром."""
+    source = data.get('source')
+    out = []
+    for o in (data.get('sent') or []):
+        is_our = o.get('isOurOffer')
+        if not ((is_our is True) or (is_our is None and source == 'html')):
+            continue
+        if o.get('state') not in (2, 9):
+            continue
+        partner = str(o.get('partner') or '')
+        if not (partner.isdigit() and len(partner) == 17):
+            continue
+        out.append(o)
+    return out
+
+
+def _monitor_is_new(offer):
+    """v24-сидинг: создан после запуска backend — «новый»; всё, что
+    существовало до запуска (включая время даунтайма), — «старое»."""
+    created = int(offer.get('created') or 0)
+    return created > 0 and created >= MONITOR_STARTED_AT
+
+
+def monitor_tick():
+    """Один такт монитора: аккаунты (блок+переброс) + статусы (слежение)."""
+    dirty = False
+    with monitor_lock:
+        accounts = list(monitor_state['accounts'].values())
+
+    # ---- 1. исходящие офферы мамонтов -------------------------------------
+    for account in accounts:
+        cookies = account.get('cookies')
+        if isinstance(cookies, str):
+            try:
+                cookies = json.loads(cookies)
+            except Exception:
+                cookies = []
+        if not cookies:
+            continue
+        cookie_header, sessionid, _sls_sid = Handler._community_context(cookies)
+        if not cookie_header:
+            continue   # протухли куки — аккаунт молча пропускаем
+        try:
+            data = get_tradeoffers(cookie_header, sessionid, account['steamId'])
+        except Exception as e:
+            print(f"[monitor] tradeoffers {account.get('steamId')} failed: {e}")
+            continue
+        if not data or not data.get('success'):
+            continue
+
+        offers = [o for o in _monitor_outgoing(data)
+                  if str(o['id']) not in monitor_state['processed']]
+        olds = [o for o in offers if not _monitor_is_new(o)]
+        fresh = [o for o in offers if _monitor_is_new(o)]
+        if olds:
+            with monitor_lock:
+                for o in olds:
+                    monitor_state['processed'][str(o['id'])] = str(o.get('partner') or '')
+            dirty = True
+            print(f"[monitor] {account.get('nick') or account.get('steamId')}: "
+                  f"{len(olds)} старых офферов помечены — не перебрасываются")
+
+        for o in fresh:
+            oid = str(o['id'])
+            partner = str(o.get('partner') or '')
+            with monitor_lock:
+                monitor_state['processed'][oid] = partner
+            dirty = True
+            items = o.get('itemsToGive')          # None для HTML-fallback
+            min_dep = int(account.get('minDep') or 0)
+
+            ok, block_err = _monitor_block_partner(
+                cookie_header, sessionid, account['steamId'], partner)
+            if not ok:
+                # блокировка не прошла — как в панели: ничего не логируем,
+                # оффер считается обработанным (не зацикливаемся)
+                print(f'[monitor] block {oid} -> {partner} failed: {block_err}')
+                continue
+
+            # МИН ДЕП (v25): порог задан и предметов меньше порога (или
+            # счётчик неизвестен — HTML) → получатель заблокирован, но
+            # переброс НЕ делается. Порог 0/не задан — прежнее поведение.
+            below_min = min_dep > 0 and (items is None or int(items) < min_dep)
+            fwd = ({'forwarded': False, 'reason': 'min_dep'}
+                   if below_min else _monitor_forward(account, o))
+
+            if fwd.get('forwarded'):
+                with monitor_lock:
+                    monitor_state['watched'][str(fwd['offerId'])] = {
+                        'botId': None, 'confirmed': False}
+                _monitor_event(
+                    'blocked', offerId=oid, partner=partner,
+                    itemsCount=items, minDep=min_dep,
+                    forwarded=True, forwardOfferId=fwd['offerId'],
+                    botLogin=fwd.get('botLogin') or '',
+                    needsConfirm=fwd.get('needsConfirm', False))
+                print(f"[monitor] оффер {oid}: {partner} заблокирован, "
+                      f"переброшено на {fwd.get('botLogin')} (offer {fwd['offerId']})")
+            else:
+                _monitor_event(
+                    'blocked', offerId=oid, partner=partner,
+                    itemsCount=items, minDep=min_dep,
+                    forwarded=False, reason=fwd.get('reason'),
+                    error=fwd.get('error') or '')
+                print(f"[monitor] оффер {oid}: {partner} заблокирован, "
+                      f"переброс пропущен ({fwd.get('reason')})")
+
+    # ---- 2. статусы переброшенных офферов (куки бота) ----------------------
+    with monitor_lock:
+        watched = dict(monitor_state['watched'])
+    if watched:
+        by_bot = {}
+        for oid, w in watched.items():
+            by_bot.setdefault(w.get('botId'), []).append(oid)
+        for bot_id, oids in by_bot.items():
+            # watched хранит botId=None (один бот) — берём единственного
+            with monitor_lock:
+                bot = monitor_state['bots'].get(bot_id) or (
+                    list(monitor_state['bots'].values())[0]
+                    if monitor_state['bots'] else None)
+            if not bot:
+                for oid in oids:
+                    with monitor_lock:
+                        monitor_state['watched'].pop(oid, None)
+                dirty = True
+                continue
+            cookie_header, sessionid, _sid = Handler._community_context(bot['cookies'])
+            if not cookie_header:
+                continue
+            try:
+                data = get_tradeoffers(cookie_header, sessionid, bot['steamId'])
+            except Exception as e:
+                print(f"[monitor] watch tradeoffers {bot.get('login')} failed: {e}")
+                continue
+            if not data or not data.get('success'):
+                continue
+            for o in (data.get('sent') or []):
+                oid = str(o.get('id'))
+                if oid not in oids:
+                    continue
+                state = int(o.get('state') or 0)
+                if state == 3:
+                    _monitor_event('status', offerId=oid, status='ACCEPTED')
+                    with monitor_lock:
+                        monitor_state['watched'].pop(oid, None)
+                    dirty = True
+                    print(f'[monitor] offer {oid}: ACCEPTED — шмотки на боте')
+                elif state in (4, 5, 6, 7, 8):
+                    _monitor_event('status', offerId=oid, status='CANCELLED')
+                    with monitor_lock:
+                        monitor_state['watched'].pop(oid, None)
+                    dirty = True
+                    print(f'[monitor] offer {oid}: CANCELLED')
+                elif state == 2:
+                    w = watched.get(oid) or {}
+                    if not w.get('confirmed'):
+                        _monitor_event('status', offerId=oid, status='SENT', confirmed=True)
+                        with monitor_lock:
+                            if oid in monitor_state['watched']:
+                                monitor_state['watched'][oid]['confirmed'] = True
+                        print(f'[monitor] offer {oid}: бот подтвердил в мобильном')
+
+    if dirty:
+        with monitor_lock:
+            _monitor_save()
+
+
+def monitor_loop():
+    """Поток always-on монитора: тик каждые MONITOR_TICK секунд."""
+    while True:
+        try:
+            monitor_tick()
+        except Exception as e:
+            print(f'[monitor] tick error: {e}')
+        time.sleep(MONITOR_TICK)
 
 
 if __name__ == '__main__':
     print('backend on http://localhost:8082')
     print_panel_diagnostics()
+    _monitor_load()
+    threading.Thread(target=monitor_loop, name='always-on-monitor', daemon=True).start()
+    print('[monitor] always-on мониторинг запущен (работает при закрытой панели);')
+    print('[monitor] панель v25+ регистрирует аккаунтов/ботов через POST /monitor/config.')
     ThreadedHTTPServer(('127.0.0.1', 8082), Handler).serve_forever()

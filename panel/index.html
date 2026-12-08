@@ -59,9 +59,9 @@
   </div>
   <div id="tradesPage" style="display:none">
    <section class="tablewrap">
-    <div class="tablehead"><h2>Trades</h2></div>
+    <div class="tablehead" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap"><h2>Trades</h2><button class="btn" id="clearTradesBtn" style="padding:8px 12px;font-size:12px" onclick="clearTrades()">Очистить журнал</button></div>
     <div class="scroll"><table class="trades-table">
-     <thead><tr><th style="width:55px">#</th><th>Предметы</th><th>Прайс</th><th>Статус</th><th>Game</th><th>OfferID</th><th>SteamID</th><th>Графа 1</th><th>Графа 2</th><th>Дата</th></tr></thead>
+     <thead><tr><th style="width:55px">#</th><th>Предметы</th><th>Прайс</th><th>Статус</th><th>Game</th><th>OfferID</th><th>SteamID</th><th>Работник</th><th>Бот</th><th>Дата</th><th style="width:70px">Действия</th></tr></thead>
      <tbody id="tradeRows"></tbody>
     </table></div>
    </section>
@@ -139,7 +139,7 @@
  <div class="modalfoot"><button class="btn" onclick="copyTradeLink()">Копировать</button><button class="btn primary" onclick="closeModal('tradeLinkModal')">Закрыть</button></div>
 </div></div>
 <div class="toast" id="toast"></div>
-<script src="app.js?v=20"></script>
+<script src="app.js?v=24"></script>
 <script>
  if (typeof attemptLogin !== 'function') {
   window.attemptLogin = function () {
