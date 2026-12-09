@@ -4,10 +4,12 @@ const BOTS_KEY = 'scp_bots_v1';
 const TRADES_KEY = 'scp_trades_v1';
 const DELETED_KEY = 'scp_deleted_v1';
 const BLOCKED_LOG_KEY = 'scp_blockedlog_v1';
+const WORKER_SESSION_KEY = 'scp_worker_session_v1';
+const WORKER_NOTES_KEY = 'scp_worker_notes_v1';
 const API_BASE_URL = '/api';
 const BACKEND_API = 'http://localhost:8082';
 
-console.log('[scp] app.js v31 loaded (ниже мин депа оффер игнорируется целиком: без блокировки и без переброса; мин деп уезжает на бэкенд сразу при вводе)');
+console.log('[scp] app.js v39 loaded (у работника в трейдах не видно, каким ботом был переброшен оффер: столбца «Бот» нет, а /worker/trades не присылает данные о боте)');
 
 const ICONS = {
   cookie: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11.496 2c.324-.016.558.292.529.615a4 4 0 0 0 4.235 4.368.713.713 0 0 1 .758.757 4 4 0 0 0 4.366 4.237c.323-.03.63.204.614.527a10 10 0 0 1-2.915 6.566A1 1 0 1 1 4.93 4.918 10 10 0 0 1 11.496 2"/><path d="M11 17h.01"/><path d="M12 12h.01"/><path d="M16 16h.01"/><path d="M16 3h.01"/><path d="M21 4h.01"/><path d="M21 8h.01"/><path d="M7 14h.01"/><path d="M9 8h.01"/></svg>',
@@ -15,7 +17,8 @@ const ICONS = {
   copyId: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="M8 9.5h8M8 12.5h5M8 15.5h8"/></svg>',
   copy: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
-  trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
+  trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+  key: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L20.5 2.5"/><path d="M15.5 7.5l3 3"/><path d="M13 10l2 2"/></svg>'
 };
 
 const PANEL_VERSION = 25;
@@ -32,6 +35,7 @@ const backend = {
 let accounts = [];
 let bots = [];
 let trades = [];
+let workers = [];          // работники теперь живут на бэкенде (data/workers.json)
 let deletedSteamIds = [];
 let editingId = null;
 let _monitorCfgTimer = null;
@@ -45,12 +49,44 @@ const _minDepLastPush = new Map();  // accountId -> { v, t } — защита о
 let _defaultMinDepTimer = null;
 let _defaultMinDepLastPush = null;  // { v, t }
 
+// ── Режим работника (v33) ────────────────────────────────────────────
+// Работник входит своим логином/паролем (выдаёт админ во вкладке
+// «Работники»), видит вкладки «Steam Главная», «Действия» и «Трейды»,
+// и только аккаунты, закреплённые за ним через запрос закрепления.
+let workerSession = null;  // { name, login, token }
+let workerAccounts = [];   // закреплённые аккаунты работника (с бэкенда)
+let _workerPanelTimer = null;
+let _workerStatusTimer = null;
+let _workerStatusBusy = false;
+// v34: трейды работника — с бэкенда, только по закреплённым аккаунтам
+let workerTrades = [];
+let _workerTradesTimer = null;
+let _tradesPushTimer = null;   // дебаунс пуша журнала трейдов на бэкенд
+// v35: мин деп в таблице работника (только свои закреплённые аккаунты)
+let workerDefaultMinDep = 0;   // глобальный дефолт с бэкенда — для подсказки в поле
+const _wMinDepTimers = new Map();    // steamId -> таймер дебаунса
+const _wMinDepLastPush = new Map(); // steamId -> { v, t } — защита от дублей
+
 const $ = id => document.getElementById(id);
 
-function isAuthed() { return sessionStorage.getItem(AUTH_KEY) === '1'; }
+function isAdmin() { return sessionStorage.getItem(AUTH_KEY) === '1'; }
 function setAuthed(v) { if (v) sessionStorage.setItem(AUTH_KEY, '1'); else sessionStorage.removeItem(AUTH_KEY); }
 
+function getWorkerSession() {
+  if (workerSession) return workerSession;
+  try { workerSession = JSON.parse(sessionStorage.getItem(WORKER_SESSION_KEY) || 'null'); } catch { workerSession = null; }
+  return workerSession;
+}
+function setWorkerSession(s) {
+  workerSession = s;
+  if (s) sessionStorage.setItem(WORKER_SESSION_KEY, JSON.stringify(s));
+  else sessionStorage.removeItem(WORKER_SESSION_KEY);
+}
+function isWorkerAuthed() { return !!getWorkerSession(); }
+function isAuthed() { return isAdmin() || isWorkerAuthed(); }
+
 async function pushMonitorConfig() {
+  if (!isAdmin()) return; // конфиг монитора пушит только панель админа
   try {
     const cleanAccounts = (accounts || []).map(a => ({
       id: a.id,
@@ -87,11 +123,56 @@ function scheduleMonitorConfigPush() {
   }, 250);
 }
 
+// v33: реестр «всех аккаунтов панели админа» — по нему бэкенд проверяет
+// запросы закрепления от работников (есть такой аккаунт на панели или нет).
+let _panelAccTimer = null;
+function schedulePanelAccountsPush() {
+  if (!isAdmin()) return;
+  if (_panelAccTimer) clearTimeout(_panelAccTimer);
+  _panelAccTimer = setTimeout(() => {
+    _panelAccTimer = null;
+    pushPanelAccounts();
+  }, 400);
+}
+function pushPanelAccounts() {
+  if (!isAdmin()) return;
+  try {
+    const list = (accounts || [])
+        .filter(a => a && a.steamId && /^\d{17}$/.test(String(a.steamId)))
+        .map(a => ({ steamId: String(a.steamId), nick: a.nick || '', avatar: a.avatar || '', loginDate: a.loginDate || '' }));
+    fetch(`${BACKEND_API}/panel/accounts`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accounts: list })
+    }).catch(() => {});
+  } catch (e) { console.warn('[panel-accounts] push failed:', e.message); }
+}
+
+function applyRoleUI() {
+  const admin = isAdmin();
+  // работнику доступны «Steam Главная», «Действия» и «Трейды» (v34)
+  document.querySelectorAll('.sidebar .nav[data-page]').forEach(b => {
+    const p = b.dataset.page;
+    if (p === 'bots' || p === 'workers') b.style.display = admin ? '' : 'none';
+  });
+  const clearBtn = $('clearTradesBtn');
+  if (clearBtn) clearBtn.style.display = admin ? '' : 'none'; // журнал трейдов чистит только админ
+  const homeLabel = document.querySelector('.sidebar .nav[data-page="home"] .label');
+  if (homeLabel) homeLabel.textContent = admin ? 'Главная' : 'Steam Главная';
+  const adminCard = $('adminActionsCard'); if (adminCard) adminCard.style.display = admin ? '' : 'none';
+  const workerCard = $('workerActionsCard'); if (workerCard) workerCard.style.display = admin ? 'none' : '';
+}
+
 function showApp() {
   $('loginScreen').style.display = 'none';
   $('app').style.display = 'flex';
-  loadData(); render(); renderTrades(); renderBots();
-  syncMinDepAndPush();
+  applyRoleUI();
+  if (isAdmin()) {
+    loadData(); render(); renderTrades(); renderBots(); refreshWorkers();
+    syncMinDepAndPush(); pushPanelAccounts();
+    pushTradesToBackend(); // v34: журнал трейдов на бэкенде — для вкладки «Трейды» работника
+  } else {
+    startWorkerMode();
+  }
 }
 
 function showLogin() {
@@ -102,14 +183,43 @@ function showLogin() {
   $('loginPass').value = '';
 }
 
-function attemptLogin() {
-  const u = ($('loginUser').value || '').trim().toLowerCase();
-  const p = ($('loginPass').value || '').trim();
-  if (u === CREDENTIALS.user && p === CREDENTIALS.pass) { setAuthed(true); showApp(); }
-  else { $('loginError').textContent = 'Неверный логин или пароль'; }
+let _loginInflight = false; // защита от двойного срабатывания (onclick + addEventListener)
+async function attemptLogin() {
+  if (_loginInflight) return;
+  _loginInflight = true;
+  try {
+    const u = ($('loginUser').value || '').trim();
+    const p = ($('loginPass').value || '').trim();
+    if (!u || !p) { $('loginError').textContent = 'Введите логин и пароль'; return; }
+    if (u.trim().toLowerCase() === CREDENTIALS.user && p === CREDENTIALS.pass) {
+      setWorkerSession(null);
+      setAuthed(true); showApp(); return;
+    }
+    // не админ — пробуем вход работника (логин/пароль выдаёт админ)
+    $('loginError').textContent = '';
+    try {
+      const res = await fetch(`${BACKEND_API}/worker/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login: u, pass: p }) });
+      const data = await res.json().catch(() => null);
+      if (data && data.success) {
+        setAuthed(false);
+        setWorkerSession({ name: data.name, login: data.login, token: data.token });
+        showApp();
+      } else {
+        $('loginError').textContent = (data && data.error) || 'Неверный логин или пароль';
+      }
+    } catch (e) {
+      $('loginError').textContent = 'Бэкенд недоступен: ' + e.message;
+    }
+  } finally {
+    _loginInflight = false;
+  }
 }
 
-function logout() { setAuthed(false); showLogin(); }
+function logout() {
+  if (isAdmin()) { setAuthed(false); }
+  else { setWorkerSession(null); stopWorkerLoops(); }
+  showLogin();
+}
 
 function loadData() {
   try { accounts = JSON.parse(localStorage.getItem(ACCOUNTS_KEY) || '[]'); } catch { accounts = []; }
@@ -132,12 +242,16 @@ function loadData() {
 function persistAccounts() {
   localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts));
   scheduleMonitorConfigPush();
+  schedulePanelAccountsPush(); // v33: реестр для проверок закрепления работниками
 }
 function persistBots() {
   localStorage.setItem(BOTS_KEY, JSON.stringify(bots));
   scheduleMonitorConfigPush();
 }
-function persistTrades() { localStorage.setItem(TRADES_KEY, JSON.stringify(trades)); }
+function persistTrades() {
+  localStorage.setItem(TRADES_KEY, JSON.stringify(trades));
+  scheduleTradesPush(); // v34: чтобы работник видел свежие трейды
+}
 function persistDeleted() { localStorage.setItem(DELETED_KEY, JSON.stringify(deletedSteamIds)); }
 function persistBlockedLog() {
   try { localStorage.setItem(BLOCKED_LOG_KEY, JSON.stringify([...tradeBlockedLog].slice(-2000))); } catch {}
@@ -165,21 +279,39 @@ function flashMinDep(el, ok) {
   el._mdFlash = setTimeout(() => el.classList.remove('md-saved', 'md-error'), ok ? 900 : 1800);
 }
 
-function toast(msg) {
+function toast(msg, ms = 2200) {
   const t = $('toast'); if (!t) return;
   t.textContent = msg; t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), 2200);
+  setTimeout(() => t.classList.remove('show'), ms);
 }
 
 function switchPage(page) {
-  const pages = {home:'homePage', trades:'tradesPage', actions:'actionsPage', bots:'botsPage'};
-  Object.values(pages).forEach(id => $(id).style.display = 'none');
-  $(pages[page] || 'homePage').style.display = 'block';
-  const titles = { home:'Главная', trades:'Trades', actions:'Действия', bots:'Боты' };
+  const admin = isAdmin();
+  // работнику доступны вкладки: home, actions и trades (v34)
+  if (!admin && page !== 'actions' && page !== 'trades') page = 'home';
+  const homeId = admin ? 'homePage' : 'workerHomePage';
+  const pages = {home: homeId, trades:'tradesPage', actions:'actionsPage', bots:'botsPage', workers:'workersPage'};
+  // прячем ОБЕ «главные» страницы: своя откроется ниже, а чужая
+  // (homePage админа при входе работника, вместе с блоком
+  // «Мин деп по умолчанию») гарантированно скрывается
+  ['homePage', 'workerHomePage', 'tradesPage', 'actionsPage',
+    'botsPage', 'workersPage'].forEach(id => {
+    const el = $(id); if (el) el.style.display = 'none';
+  });
+  const target = $(pages[page] || homeId);
+  if (target) target.style.display = 'block';
+  const titles = { home:'Главная', trades:'Trades', actions:'Действия', bots:'Боты', workers:'Работники' };
   $('pageTitle').textContent = titles[page] || titles.home;
   document.querySelectorAll('.sidebar .nav[data-page]').forEach(b => b.classList.toggle('active', b.dataset.page === page));
-  if (page === 'trades') renderTrades();
-  if (page === 'bots') renderBots();
+  if (admin) {
+    if (page === 'trades') { renderTrades(); refreshWorkers(); /* v36: свежие закрепления для колонки «Работник» */ }
+    if (page === 'bots') renderBots();
+    if (page === 'workers') refreshWorkers();
+  } else {
+    if (page === 'home') renderWorkerHome();
+    if (page === 'actions') renderWorkerActions();
+    if (page === 'trades') renderWorkerTrades();
+  }
 }
 
 function render() {
@@ -343,6 +475,7 @@ function applyMinDepToDom() {
 }
 
 async function syncMinDepFromBackend() {
+  if (!isAdmin()) return;
   try {
     const res = await fetch(`${BACKEND_API}/monitor/state`);
     const data = await res.json().catch(() => null);
@@ -463,6 +596,14 @@ function openInventory(id) {
 }
 
 function refreshInventoryModal() {
+  if (!isAdmin() && window._invWorkerSteamId) {
+    // режим работника: инвентарь закреплённого аккаунта
+    const wa = workerAccounts.find(x => String(x.steamId) === String(window._invWorkerSteamId));
+    if (!wa) return;
+    if (!wa.steamId || wa.steamId === '0') { toast('У аккаунта нет Steam ID'); return; }
+    wFetchInventory(wa.steamId, { force: true, showToast: true });
+    return;
+  }
   const a = accounts.find(x => x.id === window._invAccountId); if (!a) return;
   if (!a.steamId || a.steamId === '0') { toast('У аккаунта нет Steam ID'); return; }
   fetchInventory(a.steamId, { force: true, showToast: true });
@@ -485,6 +626,12 @@ function fmtItems(t) {
 function renderTrades() {
   const body = $('tradeRows');
   const clearBtn = $('clearTradesBtn');
+  // v38: столбец «Действия» есть только у админа — возвращаем его и
+  // подсказку столбца «Работник» (если до этого в этом же браузере
+  // открывали панель работника)
+  const ath = $('tradeActionsTh'); if (ath) ath.style.display = '';
+  const bth = $('tradeBotTh'); if (bth) bth.style.display = ''; // v39: «Бот» — тоже только у админа
+  const wth = $('tradeWorkerTh'); if (wth) wth.title = 'Если аккаунт закреплён за работником — показывается его ник, иначе «admin»';
   const visibleTrades = trades.filter(t => t && t.status !== 'Заблокирован авто');
   if (clearBtn) clearBtn.disabled = !visibleTrades.length;
   if (!visibleTrades.length) {
@@ -506,7 +653,7 @@ function renderTrades() {
       <td>${escapeHtml(t.game || '—')}</td>
       <td class="steamid">${escapeHtml(t.offerId || '—')}</td>
       <td class="steamid">${escapeHtml(t.steamId || '—')}</td>
-      <td>${escapeHtml(t.column1 || '—')}</td>
+      <td title="${workerNameBySteamId(t.steamId) ? 'Аккаунт закреплён за работником — показан его ник' : 'Работник, записанный в журнале'}">${escapeHtml(tradeWorkerName(t))}</td>
       <td>${escapeHtml(t.column2 || '—')}</td>
       <td>${escapeHtml(t.date || '—')}</td>
       <td><div class="actions"><button class="iconbtn danger" title="Удалить лог трейда" onclick="removeTrade('${t.id}')">${ICONS.trash}</button></div></td>
@@ -540,12 +687,576 @@ function clearTrades() {
   toast('Логи трейдов очищены');
 }
 
+// ── v34: журнал трейдов на бэкенде (вкладка «Трейды» у работника) ──
+// Трейды создаются в браузере админа (localStorage). Чтобы работник
+// видел их из своего браузера, панель админа пушит журнал на бэкенд
+// (POST /trades/push), а панель работника читает GET /worker/trades —
+// бэкенд сам фильтрует: работнику уходят только трейды аккаунтов,
+// закреплённых за ним.
+function cleanTradeForPush(t) {
+  return {
+    id: t.id || '',
+    ts: t.ts || null,
+    items: t.items || '',
+    itemsCount: (t.itemsCount != null ? Number(t.itemsCount) : null),
+    price: t.price || '',
+    status: t.status || '',
+    game: t.game || '',
+    offerId: t.offerId || '',
+    steamId: t.steamId || '',
+    // v36: аккаунт закреплён за работником -> в журнале на бэкенде
+    // (вкладка «Трейды» у работника) тоже стоит его ник
+    column1: workerNameBySteamId(t.steamId) || t.column1 || '',
+    column2: t.column2 || '',
+    botId: t.botId || null,
+    confirmPending: !!t.confirmPending,
+    date: t.date || ''
+  };
+}
+
+function scheduleTradesPush() {
+  if (!isAdmin()) return; // журнал на бэкенд пушит только панель админа
+  if (_tradesPushTimer) clearTimeout(_tradesPushTimer);
+  _tradesPushTimer = setTimeout(() => {
+    _tradesPushTimer = null;
+    pushTradesToBackend();
+  }, 1500);
+}
+
+async function pushTradesToBackend() {
+  if (!isAdmin()) return;
+  try {
+    const list = trades.filter(t => t && t.status !== 'Заблокирован авто')
+        .slice(-1000).map(cleanTradeForPush);
+    await fetch(`${BACKEND_API}/trades/push`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trades: list })
+    });
+  } catch (e) { console.warn('[trades/push] failed:', e.message); }
+}
+
+async function loadWorkerTrades() {
+  const s = getWorkerSession();
+  if (!s || !s.token) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/worker/trades?token=${encodeURIComponent(s.token)}`);
+    const data = await res.json().catch(() => null);
+    if (!data || !data.success || !Array.isArray(data.trades)) return;
+    workerTrades = data.trades;
+    const pageEl = $('tradesPage');
+    if (pageEl && pageEl.style.display !== 'none') renderWorkerTrades();
+  } catch (e) { console.warn('[worker/trades] load failed:', e.message); }
+}
+
+function renderWorkerTrades() {
+  const body = $('tradeRows');
+  if (!body) return;
+  // v38: у работника столбца «Действия» нет, а «Работник» — всегда
+  // сам работник (что бы ни стояло в записи журнала: admin, бот или
+  // чужой ник) — это обмены его закреплённых аккаунтов
+  const ath = $('tradeActionsTh'); if (ath) ath.style.display = 'none';
+  const wth = $('tradeWorkerTh'); if (wth) wth.title = 'Обмены ваших закреплённых аккаунтов — всегда помечаются вашим ником';
+  // v39: каким ботом был переброшен оффер работнику не показываем —
+  // столбца «Бот» у работника нет (бэкенд и данные о боте не присылает)
+  const bth = $('tradeBotTh'); if (bth) bth.style.display = 'none';
+  const me = String((getWorkerSession() || {}).name || '').trim();
+  const list = workerTrades.filter(t => t && t.status !== 'Заблокирован авто');
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="9" class="empty"><div class="emptyicon">⇄</div><strong>Обменов пока нет</strong>Здесь появятся обмены по закреплённым за вами аккаунтам.</td></tr>';
+  } else {
+    const shown = [...list].reverse();
+    body.innerHTML = shown.map((t, i) => {
+      const cls = TRADE_STATUS_CLS[t.status] || '';
+      const hint = (t.status === 'SENT' && t.confirmPending)
+          ? ' title="бот ещё не подтвердил оффер в мобильном Steam"' : '';
+      const items = fmtItems(t);
+      const itemsTitle = (t.items && t.items !== items)
+          ? ` title="${escapeHtml(t.items)}"` : '';
+      return `<tr>
+      <td style="color:#858ba3">${i+1}</td>
+      <td${itemsTitle}>${escapeHtml(items)}</td>
+      <td class="trade-price">${escapeHtml(t.price || '—')}</td>
+      <td><span class="trade-status ${cls}"${hint}>${escapeHtml(t.status || '—')}</span></td>
+      <td>${escapeHtml(t.game || '—')}</td>
+      <td class="steamid">${escapeHtml(t.offerId || '—')}</td>
+      <td class="steamid">${escapeHtml(t.steamId || '—')}</td>
+      <td>${escapeHtml(me || t.column1 || '—')}</td>
+      <td>${escapeHtml(t.date || '—')}</td>
+    </tr>`;
+    }).join('');
+  }
+  $('tradeCount').textContent = `Показано ${list.length} обменов`;
+}
+
 function getActionSteamId() { return $('actionSteamId').value.trim() || '76561198094436639'; }
 function actionRequestPin() { toast(`Запрос закрепления · ${getActionSteamId()}`); }
 function actionCheckOfferSwap() { toast(`Проверка сессии в подмене офферов · ${getActionSteamId()}`); }
-function actionCheckAutologinMaFile() { toast(`Проверка сессии в мафайлах автологин · ${getActionSteamId()}`); }
-function actionCheckMaFileGenerated() { toast(`Проверка генерации мафайла · ${getActionSteamId()}`); }
 function actionCheckAuthorizations() { toast(`Проверка в авторизациях · ${getActionSteamId()}`); }
+
+// ── Работники (v33: хранятся на бэкенде — логин, пароль, доступ, закрепления) ──
+// Столбец «Обменов» считает обмены аккаунтов, закреплённых за работником.
+// v36: аккаунт закреплён за работником -> в журнале Trades вместо «admin»
+// показывается (и записывается) ник этого работника.
+function workerNameBySteamId(sid) {
+  const s = String(sid || '').trim();
+  if (!s) return '';
+  const w = workers.find(x => Array.isArray(x.pinned) && x.pinned.some(p => String(p) === s));
+  return w ? String(w.name || '').trim() : '';
+}
+
+// эффективный «Работник» трейда: закрепление аккаунта приоритетнее
+// старого значения (все трейды писались с column1='admin')
+function tradeWorkerName(t) {
+  if (!t) return '—';
+  return workerNameBySteamId(t.steamId) || String(t.column1 || '').trim() || '—';
+}
+
+function workerTradesCount(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (!n) return 0;
+  return trades.filter(t => t && t.status !== 'Заблокирован авто' && tradeWorkerName(t).toLowerCase() === n).length;
+}
+
+function workerContactHtml(w) {
+  const c = String(w.contact || '').trim();
+  if (!c) return '<span style="color:#6b5a70">—</span>';
+  if (/^https?:\/\//i.test(c)) return `<a href="${escapeHtml(c)}" target="_blank" rel="noopener" title="Открыть контакт" style="color:#8fd19e;text-decoration:none">${escapeHtml(c)}</a>`;
+  if (c.startsWith('@')) return `<a href="https://t.me/${encodeURIComponent(c.slice(1))}" target="_blank" rel="noopener" title="Написать в Telegram" style="color:#8fd19e;text-decoration:none">${escapeHtml(c)}</a>`;
+  return escapeHtml(c);
+}
+
+function renderWorkers() {
+  const body = $('workerRows');
+  if (!body) return;
+  if (!workers.length) {
+    body.innerHTML = '<tr><td colspan="9" class="empty"><div class="emptyicon">❖</div><strong>Работников пока нет</strong>Добавьте первого в форме выше.</td></tr>';
+  } else {
+    body.innerHTML = workers.map((w, i) => {
+      const cnt = workerTradesCount(w.name);
+      const pinned = Array.isArray(w.pinned) ? w.pinned : [];
+      const pinList = (w.pinnedAccounts || []).map(p => `${p.nick || p.steamId} (${p.steamId})`).join('\n');
+      const pinHtml = pinned.length
+          ? `<b style="color:#7ee0a3" title="${escapeHtml(pinList)}">${pinned.length}</b>`
+          : '<span style="color:#6b5a70">0</span>';
+      const accBtn = w.enabled
+          ? `<button class="btn" style="padding:5px 10px;font-size:11px;background:#1d3a2a;color:#9fe8b4" title="Отозвать доступ работника" onclick="toggleWorkerAccess('${w.id}')">✓ Выдан</button>`
+          : `<button class="btn" style="padding:5px 10px;font-size:11px" title="Выдать работнику доступ к панели" onclick="toggleWorkerAccess('${w.id}')">Выдать доступ</button>`;
+      return `<tr>
+      <td style="color:#858ba3">${i+1}</td>
+      <td><strong>${escapeHtml(w.name || '—')}</strong></td>
+      <td>${workerContactHtml(w)}</td>
+      <td title="Логин для входа в панель">${escapeHtml(w.login || '—')}</td>
+      <td>${accBtn}</td>
+      <td title="Аккаунтов закреплено за работником${pinList ? ':\n' + escapeHtml(pinList) : ''}">${pinHtml}</td>
+      <td title="Обменов по аккаунтам, закреплённым за работником (журнал Trades)">${cnt ? `<b style="color:#7ee0a3">${cnt}</b>` : '<span style="color:#6b5a70">0</span>'}</td>
+      <td>${escapeHtml(w.added || '—')}</td>
+      <td><div class="actions"><button class="iconbtn" title="Сменить пароль работника" onclick="changeWorkerPass('${w.id}')">${ICONS.key}</button><button class="iconbtn danger" title="Удалить работника" onclick="removeWorker('${w.id}')">${ICONS.trash}</button></div></td>
+    </tr>`;
+    }).join('');
+  }
+  const c = $('workerCount');
+  if (c) c.textContent = `Показано ${workers.length} работников`;
+}
+
+async function refreshWorkers() {
+  try {
+    const res = await fetch(`${BACKEND_API}/workers`);
+    const data = await res.json().catch(() => null);
+    if (data && data.success && Array.isArray(data.workers)) {
+      workers = data.workers;
+      renderWorkers();
+      // v36: закрепления могли измениться — колонка «Работник» в трейдах
+      // строится по ним, обновляем и её (если открыта)
+      if (isAdmin() && $('tradesPage') && $('tradesPage').style.display !== 'none') renderTrades();
+    }
+  } catch (e) { console.warn('[workers] load failed:', e.message); }
+}
+
+async function addWorker() {
+  const name = ($('workerName').value || '').trim();
+  const contact = ($('workerContact').value || '').trim();
+  const login = ($('workerLogin').value || '').trim();
+  const pass = ($('workerPass').value || '').trim();
+  if (!name) { toast('Укажите ник работника'); return; }
+  try {
+    const res = await fetch(`${BACKEND_API}/workers/add`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, contact, login, pass }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      const w = data.worker || {};
+      if (data.generated) toast(`Работник добавлен. Пароль: ${w.pass || ''} (сохраните и выдайте его)`, 8000);
+      else toast('Работник добавлен — выдайте доступ кнопкой в таблице');
+      $('workerName').value = ''; $('workerContact').value = ''; $('workerLogin').value = ''; $('workerPass').value = '';
+      await refreshWorkers();
+    } else {
+      toast((data && data.error) || 'Не удалось добавить работника');
+    }
+  } catch (e) { toast('Бэкенд недоступен: ' + e.message); }
+}
+
+async function workerUpdate(id, patch) {
+  try {
+    const res = await fetch(`${BACKEND_API}/workers/update`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ id }, patch)) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      if (patch.pass !== undefined) {
+        if (data.generated) toast(`Новый пароль: ${data.pass || ''} (сохраните и выдайте его)`, 8000);
+        else toast('Пароль обновлён — работнику нужно войти заново');
+      }
+      if (patch.enabled !== undefined) toast(patch.enabled ? 'Доступ выдан' : 'Доступ отозван');
+      await refreshWorkers();
+    } else {
+      toast((data && data.error) || 'Не удалось изменить работника');
+    }
+  } catch (e) { toast('Бэкенд недоступен: ' + e.message); }
+}
+
+function changeWorkerPass(id) {
+  const w = workers.find(x => x.id === id); if (!w) return;
+  const p = prompt(`Новый пароль для «${w.name || ''}» (пусто — сгенерировать автоматически):`, '');
+  if (p === null) return;
+  workerUpdate(id, { pass: p.trim() });
+}
+
+function toggleWorkerAccess(id) {
+  const w = workers.find(x => x.id === id); if (!w) return;
+  workerUpdate(id, { enabled: !w.enabled });
+}
+
+async function removeWorker(id) {
+  const w = workers.find(x => x.id === id); if (!w) return;
+  if (!confirm(`Удалить работника ${w.name || ''}? Его закрепления снимутся.`)) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/workers/remove`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) { await refreshWorkers(); toast('Работник удалён'); }
+    else toast((data && data.error) || 'Не удалось удалить работника');
+  } catch (e) { toast('Бэкенд недоступен: ' + e.message); }
+}
+
+// ── Режим работника: «Steam Главная» + «Действия» + «Трейды» (v34) ──
+// Работник видит только закреплённые за ним аккаунты; список приходит
+// с бэкенда (GET /worker/panel), поэтому вкладка не показывает все
+// аккаунты панели, а закрепление проверяет сам бэкенд. Вкладка «Трейды»
+// читает GET /worker/trades — бэкенд отдаёт только обмены аккаунтов,
+// закреплённых за этим работником.
+async function startWorkerMode() {
+  applyRoleUI();
+  switchPage('home');
+  const ok = await loadWorkerPanel();
+  if (!isWorkerAuthed()) return; // успели разлогиниться
+  if (!ok) { // токен недействителен / доступ отозван
+    toast('Доступ закрыт или сессия недействительна — войдите заново');
+    logout();
+    return;
+  }
+  loadWorkerTrades(); // v34: трейды закреплённых аккаунтов — во вкладке «Трейды»
+  startWorkerLoops();
+}
+
+async function loadWorkerPanel() {
+  const s = getWorkerSession();
+  if (!s || !s.token) return false;
+  try {
+    const res = await fetch(`${BACKEND_API}/worker/panel?token=${encodeURIComponent(s.token)}`);
+    const data = await res.json().catch(() => null);
+    if (res.status === 401 || res.status === 403 || (data && data.success === false && /сесси|доступ/i.test(String(data.error || '')))) {
+      return false;
+    }
+    if (!data || !data.success) return true; // временный сбой — показываем старое
+    mergeWorkerPanel(data);
+    return true;
+  } catch (e) {
+    console.warn('[worker/panel] failed:', e.message);
+    return true;
+  }
+}
+
+function mergeWorkerPanel(data) {
+  const notes = loadWorkerNotes();
+  workerDefaultMinDep = Math.max(0, Number(data.defaultMinDep || 0) || 0);
+  const prev = new Map(workerAccounts.map(a => [String(a.steamId), a]));
+  workerAccounts = (data.accounts || []).map(sa => {
+    const sid = String(sa.steamId || '').trim();
+    const old = prev.get(sid) || {};
+    return {
+      steamId: sid,
+      nick: sa.nick || ('User ' + sid.slice(-4)),
+      avatar: sa.avatar || '',
+      loginDate: sa.loginDate || '—',
+      hasCookies: !!sa.hasCookies,
+      cookies: sa.cookies || null,
+      balance: Number(sa.balance || 0),
+      inventory: Array.isArray(sa.inventory) && sa.inventory.length ? sa.inventory : (Array.isArray(old.inventory) ? old.inventory : []),
+      inventoryUpdatedAt: sa.inventoryUpdatedAt || old.inventoryUpdatedAt || null,
+      minDep: Math.max(0, Number(sa.minDep || 0) || 0), // v35: мин деп с бэкенда
+      online: old.online || 'offline',
+      game: old.game || null,
+      note: notes[sid] !== undefined ? notes[sid] : (old.note || '')
+    };
+  });
+  // если работник печатает заметку — не перерисовываем таблицу под ним
+  const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest('#workerHomeRows');
+  if (!typing) renderWorkerHome();
+  else { workerPills(); }
+  renderWorkerActions();
+}
+
+function workerPills() {
+  $('onlineCount').textContent = `Онлайн: ${workerAccounts.filter(a => a.online && a.online !== 'offline').length}`;
+  $('accountCount').textContent = `Аккаунтов: ${workerAccounts.length}`;
+  const sc = $('wShownCount');
+  if (sc) sc.textContent = `Показано ${workerAccounts.length} аккаунтов`;
+}
+
+function renderWorkerHome() {
+  const body = $('workerHomeRows');
+  if (!body) return;
+  if (!workerAccounts.length) {
+    body.innerHTML = '<tr><td colspan="10" class="empty"><div class="emptyicon">◈</div><strong>Аккаунтов пока нет</strong>Закрепите аккаунт во вкладке «Действия».</td></tr>';
+  } else {
+    body.innerHTML = workerAccounts.map((a, i) => `<tr>
+      <td style="color:#858ba3">${i+1}</td>
+      <td><div style="display:flex;align-items:center;gap:10px"><a href="https://steamcommunity.com/profiles/${escapeHtml(a.steamId)}" target="_blank" rel="noopener" title="Открыть профиль Steam" style="display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit;cursor:pointer"><div style="width:32px;height:32px;border-radius:9px;background:#2a1018;overflow:hidden;display:grid;place-items:center;color:#ffc0c8">${a.avatar ? `<img src="${escapeHtml(a.avatar)}" style="width:100%;height:100%;object-fit:cover">` : '◉'}</div><span>${escapeHtml(a.nick || '—')}</span></a></div></td>
+      <td class="steamid">${escapeHtml(a.steamId)}</td>
+      <td><button class="balance" onclick="wOpenInventory('${a.steamId}')">${Number(a.balance || 0).toFixed(2)} $ ↗</button></td>
+      <td title="По наличию сессии (куки) на бэкенде"><span class="status ${a.hasCookies ? 'valid' : 'invalid'}">${a.hasCookies ? '● VALID' : '● NOT VALID'}</span></td>
+      <td>${presenceHtml(a)}</td>
+      <td class="login-date">${escapeHtml(a.loginDate || '—')}</td>
+      <td><input class="min-dep" type="number" data-sid="${escapeHtml(a.steamId)}" value="${a.minDep || 0}" min="0" placeholder="${workerDefaultMinDep > 0 ? 'по умолч. ' + workerDefaultMinDep : '0'}" title="Мин. число шмоток для переброса. 0 = значение по умолчанию (${workerDefaultMinDep > 0 ? workerDefaultMinDep : 'выкл'}). Применяется сразу при вводе — как у админа." oninput="onWorkerMinDepInput(this,'${a.steamId}')" onchange="updateWorkerMinDep('${a.steamId}',this.value,this)"></td>
+      <td><input class="note" value="${escapeHtml(a.note || '')}" placeholder="Добавить заметку..." onchange="updateWorkerNote('${a.steamId}',this.value)"></td>
+      <td><div class="actions"><button class="iconbtn" title="Копировать Steam ID" onclick="wCopySteamId('${a.steamId}')">${ICONS.copyId}</button><button class="iconbtn" title="Копировать куки" onclick="wCopyCookies('${a.steamId}')">${ICONS.cookie}</button><button class="iconbtn" title="mBrowser" onclick="wOpenMBrowser('${a.steamId}')">${ICONS.planet}</button><button class="iconbtn danger" title="Открепить аккаунт" onclick="workerUnpin('${a.steamId}')">${ICONS.trash}</button></div></td>
+    </tr>`).join('');
+  }
+  workerPills();
+}
+
+// v35: мин деп работника — то же поведение, что у админа: сохранение на
+// бэкенд уже по вводу (дебаунс), не ждём blur/Enter. Отправляем на
+// /worker/mindep — бэкенд меняет то же значение монитора и рассылает
+// событие mindep всем панелям (админ увидит ~за 2с).
+function _cancelWMinDepTimer(sid) {
+  if (_wMinDepTimers.has(sid)) { clearTimeout(_wMinDepTimers.get(sid)); _wMinDepTimers.delete(sid); }
+}
+
+function _wMinDepInputEl(sid) {
+  try { return document.querySelector(`#workerHomeRows input.min-dep[data-sid="${sid}"]`); } catch { return null; }
+}
+
+function onWorkerMinDepInput(el, sid) {
+  _cancelWMinDepTimer(sid);
+  if (!el) return;
+  const raw = String(el.value != null ? el.value : '').trim();
+  if (raw === '' || !/^\d+$/.test(raw)) return; // недопечатано — не отправляем
+  _wMinDepTimers.set(sid, setTimeout(() => {
+    _wMinDepTimers.delete(sid);
+    updateWorkerMinDep(sid, el.value, el);
+  }, MIN_DEP_INPUT_DEBOUNCE_MS));
+}
+
+async function updateWorkerMinDep(sid, value, srcEl) {
+  _cancelWMinDepTimer(sid);
+  const a = workerAccounts.find(x => String(x.steamId) === String(sid));
+  if (!a) return;
+  a.minDep = Math.max(0, Number(value) || 0);
+  const el = srcEl || _wMinDepInputEl(sid);
+  if (el && String(el.value).trim() !== '' && Number(el.value) !== a.minDep) el.value = a.minDep;
+  const last = _wMinDepLastPush.get(sid);
+  if (last && Number(last.v) === Number(a.minDep) && Date.now() - last.t < 2000) return;
+  const s = getWorkerSession();
+  if (!s || !s.token) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/worker/mindep`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: a.steamId, minDep: a.minDep }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      _wMinDepLastPush.set(sid, { v: Number(data.minDep) || 0, t: Date.now() });
+      a.minDep = Math.max(0, Number(data.minDep) || 0);
+      console.log(`[worker/min-dep] ${data.nick || data.steamId}: бэкенд сохранил мин деп = ${data.minDep}`);
+      if (el) { el.classList.remove('md-error'); if (String(el.value).trim() !== '' && Number(el.value) !== a.minDep) el.value = a.minDep; }
+      flashMinDep(el, true);
+    } else {
+      console.warn('[worker/min-dep] бэкенд не сохранил значение:', (data && data.error) || `HTTP ${res.status}`);
+      flashMinDep(el, false);
+      toast('⚠ Мин деп не сохранён: ' + ((data && data.error) || 'ошибка бэкенда'));
+    }
+  } catch (e) {
+    console.warn('[worker/min-dep] push failed:', e.message);
+    flashMinDep(el, false);
+    toast('⚠ Мин деп не отправлен (бэкенд недоступен?)');
+  }
+}
+
+function renderWorkerActions() {
+  const box = $('workerPinnedList');
+  if (!box) return;
+  if (!workerAccounts.length) {
+    box.innerHTML = '<div style="font-size:12px;color:#858ba3">Пока ничего не закреплено.</div>';
+    return;
+  }
+  box.innerHTML = workerAccounts.map(a => `
+    <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid #2a2230;border-radius:10px;background:#1a141f">
+      <div style="width:28px;height:28px;border-radius:8px;background:#2a1018;overflow:hidden;display:grid;place-items:center;color:#ffc0c8;flex:none">${a.avatar ? `<img src="${escapeHtml(a.avatar)}" style="width:100%;height:100%;object-fit:cover">` : '◉'}</div>
+      <div style="flex:1;min-width:0">
+        <div style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(a.nick || '—')}</div>
+        <div class="steamid" style="cursor:pointer;font-size:11px" title="Клик — скопировать SteamID" onclick="wCopySteamId('${a.steamId}')">${escapeHtml(a.steamId)}</div>
+      </div>
+      <button class="btn" style="padding:6px 10px;font-size:11px" onclick="workerUnpin('${a.steamId}')">Открепить</button>
+    </div>`).join('');
+}
+
+function loadWorkerNotes() {
+  try { return JSON.parse(localStorage.getItem(WORKER_NOTES_KEY) || '{}') || {}; } catch { return {}; }
+}
+
+function updateWorkerNote(steamId, value) {
+  const notes = loadWorkerNotes();
+  notes[String(steamId)] = value;
+  try { localStorage.setItem(WORKER_NOTES_KEY, JSON.stringify(notes)); } catch {}
+  const a = workerAccounts.find(x => String(x.steamId) === String(steamId));
+  if (a) a.note = value;
+}
+
+function wCopySteamId(sid) {
+  const a = workerAccounts.find(x => String(x.steamId) === String(sid));
+  if (!a) return;
+  navigator.clipboard?.writeText(a.steamId).then(() => toast('Steam ID скопирован')).catch(() => toast('Не удалось скопировать'));
+}
+
+function wCopyCookies(sid) {
+  const a = workerAccounts.find(x => String(x.steamId) === String(sid));
+  if (!a || !a.cookies) { toast('Куки не найдены'); return; }
+  const text = typeof a.cookies === 'string' ? a.cookies : JSON.stringify(a.cookies, null, 2);
+  navigator.clipboard?.writeText(text).then(() => toast('Куки скопированы')).catch(() => toast('Не удалось скопировать'));
+}
+
+function wOpenInventory(sid) {
+  const a = workerAccounts.find(x => String(x.steamId) === String(sid));
+  if (!a) return;
+  window._invWorkerSteamId = String(sid);
+  $('inventoryTitle').textContent = `Инвентарь · ${a.nick || a.steamId}`;
+  renderInventoryModal(a);
+  $('inventoryModal').classList.add('show');
+  const stale = !a.inventoryUpdatedAt || Date.now() - a.inventoryUpdatedAt > INV_STALE_MS;
+  if (!Array.isArray(a.inventory) || !a.inventory.length || stale) {
+    wFetchInventory(a.steamId, { force: stale, showToast: !a.inventory || !a.inventory.length });
+  }
+}
+
+async function wFetchInventory(steamid, opts = {}) {
+  if (!steamid || steamid === '0' || invLoading.has(steamid)) return null;
+  invLoading.add(steamid);
+  if (opts.showToast) toast('Парсинг инвентаря (LOLZTEAM): CS2, Dota 2, Rust...');
+  try {
+    const res = await fetch(`${BACKEND_API}/inventory`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamid, force: !!opts.force }) });
+    const data = await res.json().catch(() => ({}));
+    if (!data.success) { if (opts.showToast) toast('Ошибка инвентаря: ' + (data.error || `HTTP ${res.status}`)); return null; }
+    const acc = workerAccounts.find(x => String(x.steamId) === String(steamid));
+    if (acc) {
+      acc.inventory = data.games || [];
+      acc.balance = Number((data.total && data.total.value) || 0);
+      acc.inventoryUpdatedAt = data.updatedAt || Date.now();
+      const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest('#workerHomeRows');
+      if (!typing) renderWorkerHome();
+      if (window._invWorkerSteamId === String(steamid)) renderInventoryModal(acc);
+    }
+    if (opts.showToast) toast(`Инвентарь: ${money(data.total.value)} · трейдбл ${money(data.total.tradableValue)}`);
+    return data;
+  } catch (e) { if (opts.showToast) toast('Ошибка сети: ' + e.message); return null; }
+  finally { invLoading.delete(steamid); }
+}
+
+async function workerRequestPin() {
+  const s = getWorkerSession(); if (!s) return;
+  const sid = ($('workerActionSteamId').value || '').trim();
+  if (!sid) { toast('Введите SteamID'); return; }
+  try {
+    const res = await fetch(`${BACKEND_API}/worker/pin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: sid }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      toast(data.already ? 'Аккаунт уже закреплён за вами' : 'Аккаунт закреплён за вами');
+      $('workerActionSteamId').value = '';
+      await loadWorkerPanel();
+    } else if (res.status === 401 || res.status === 403) {
+      toast((data && data.error) || 'Сессия недействительна — войдите заново');
+      logout();
+    } else {
+      toast((data && data.error) || 'Не удалось закрепить аккаунт', 4000);
+    }
+  } catch (e) { toast('Ошибка сети: ' + e.message); }
+}
+
+async function workerUnpin(sid) {
+  const s = getWorkerSession(); if (!s) return;
+  if (!confirm(`Открепить аккаунт ${sid}?`)) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/worker/unpin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: String(sid) }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) { toast('Аккаунт откреплён'); await loadWorkerPanel(); }
+    else if (res.status === 401 || res.status === 403) { toast((data && data.error) || 'Сессия недействительна'); logout(); }
+    else toast((data && data.error) || 'Не удалось открепить аккаунт');
+  } catch (e) { toast('Ошибка сети: ' + e.message); }
+}
+
+async function wRefreshOnlineStatuses() {
+  if (!isWorkerAuthed() || _workerStatusBusy) return;
+  const ids = workerAccounts.map(a => String(a.steamId)).filter(Boolean);
+  if (!ids.length) return;
+  _workerStatusBusy = true;
+  try {
+    let data = null;
+    for (let attempt = 0; attempt < 3 && !data; attempt++) {
+      if (attempt) await new Promise(r => setTimeout(r, 3000 * attempt));
+      try {
+        const r = await fetch(`${BACKEND_API}/statuses`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamids: ids }) });
+        data = await r.json().catch(() => null);
+        if (!data || !data.success || !Array.isArray(data.results)) data = null;
+      } catch (e) { console.warn(`[worker-statuses] attempt ${attempt + 1} failed:`, e); }
+    }
+    if (!data) return;
+    let changed = false;
+    for (const res of (data.results || [])) {
+      const a = workerAccounts.find(x => String(x.steamId) === String(res.steamid));
+      if (!a) continue;
+      if (res.state) {
+        if (a.online !== res.state) { a.online = res.state; changed = true; }
+        const g = res.game || null;
+        if (a.game !== g) { a.game = g; changed = true; }
+      }
+    }
+    if (changed) {
+      const typing = document.activeElement && document.activeElement.closest && document.activeElement.closest('#workerHomeRows');
+      if (!typing) renderWorkerHome(); else workerPills();
+    }
+  } finally { _workerStatusBusy = false; }
+}
+
+function startWorkerLoops() {
+  stopWorkerLoops();
+  _workerPanelTimer = setInterval(async () => {
+    if (!isWorkerAuthed()) return;
+    const ok = await loadWorkerPanel();
+    if (!ok && isWorkerAuthed()) { // доступ отозвали / сессию убили
+      toast('Доступ закрыт или сессия недействительна — войдите заново');
+      logout();
+    }
+  }, 10000);
+  // v34: трейды закреплённых аккаунтов обновляются вместе с панелью
+  _workerTradesTimer = setInterval(() => {
+    if (isWorkerAuthed()) loadWorkerTrades();
+  }, 10000);
+  const tick = () => {
+    _workerStatusTimer = setTimeout(async () => {
+      await wRefreshOnlineStatuses();
+      if (isWorkerAuthed()) tick();
+    }, 30000);
+  };
+  tick();
+}
+
+function stopWorkerLoops() {
+  if (_workerPanelTimer) { clearInterval(_workerPanelTimer); _workerPanelTimer = null; }
+  if (_workerTradesTimer) { clearInterval(_workerTradesTimer); _workerTradesTimer = null; }
+  if (_workerStatusTimer) { clearTimeout(_workerStatusTimer); _workerStatusTimer = null; }
+}
 
 function renderBots() {
   const body = $('botRows');
@@ -743,7 +1454,14 @@ async function fetchAccountTradeUrl(acc, opts = {}) {
   } finally { tradeUrlInflight.delete(acc.steamId); }
 }
 
-function mbAccount() { return accounts.find(x => x.id === window._mbAccountId); }
+// v37: в режиме работника модалка открыта по steamId закреплённого аккаунта
+// (_mbWorkerSid), в режиме админа — по id аккаунта из его таблицы
+function mbAccount() {
+  if (window._mbWorkerSid) {
+    return workerAccounts.find(x => String(x.steamId) === String(window._mbWorkerSid));
+  }
+  return accounts.find(x => x.id === window._mbAccountId);
+}
 function mbCookies(acc) {
   if (Array.isArray(acc.cookies) && acc.cookies.length) return acc.cookies;
   if (typeof acc.cookies === 'string' && acc.cookies.trim()) return acc.cookies;
@@ -817,22 +1535,38 @@ async function mbSteamAction(action, inputId, btn) {
 function mbFriendAction(action, btn) { return mbSteamAction(action, 'mbFriend', btn); }
 function mbBlockAction(action, btn) { return mbSteamAction(action, 'mbBlock', btn); }
 
-function openMBrowser(id) {
-  const a = accounts.find(x => x.id === id); if (!a) return;
+function _mbFillModal(a) {
+  // v37: общее заполнение модалки mBrowser — и для админа, и для работника
   $('mbSteamId').textContent = a.steamId || '—'; $('mbNick').value = a.nick || ''; $('mbAvatar').value = a.avatar || ''; $('mbBio').value = a.bio || '';
   if ($('mbFriend')) $('mbFriend').value = '';
   if ($('mbBlock')) $('mbBlock').value = '';
-  $('mbModal').classList.add('show'); window._mbAccountId = id;
+  $('mbModal').classList.add('show');
   window._mbOriginal = { nick: a.nick || '', bio: a.bio || '', avatar: a.avatar || '' };
   window._mbPrivacyOriginal = null;
   window._mbPrivacyTouched = false;
   mbApplyPrivacyUI({ profile: 'private', gameDetails: 'private', inventory: 'private', comments: 'private' });
   mbLoadProfileInfo(a);
+}
+
+function openMBrowser(id) {
+  const a = accounts.find(x => x.id === id); if (!a) return;
+  window._mbWorkerSid = null;           // режим админа
+  window._mbAccountId = id;
+  _mbFillModal(a);
   if (!a.tradeUrl) fetchAccountTradeUrl(a, { silent: true });
 }
 
+// v37: работник открывает mBrowser по своему закреплённому аккаунту —
+// доступны те же функции: ник/аватар/описание, приватность, друзья, блокировки
+function wOpenMBrowser(sid) {
+  const a = workerAccounts.find(x => String(x.steamId) === String(sid)); if (!a) return;
+  window._mbAccountId = null;
+  window._mbWorkerSid = String(sid);
+  _mbFillModal(a);
+}
+
 async function saveMBrowser() {
-  const id = window._mbAccountId; const a = accounts.find(x => x.id === id); if (!a) return;
+  const a = mbAccount(); if (!a) return;
   const newNick = $('mbNick').value.trim(); const newBio = $('mbBio').value.trim();
   const newAvatar = ($('mbAvatar').value || '').trim();
   const cookies = mbCookies(a);
@@ -871,7 +1605,21 @@ async function saveMBrowser() {
     a.nick = newNick; a.bio = newBio;
     if (newAvatar && !avatarUploaded) a.avatar = newAvatar;
     a._editedAt = Date.now();
-    persistAccounts(); render(); closeModal('mbModal');
+    if (window._mbWorkerSid) {
+      // v37: работник — обновляем его таблицу и заодно реестр на бэкенде
+      // (ник/аватар), чтобы опрос панели (~10с) не вернул старое значение
+      renderWorkerHome();
+      const s = getWorkerSession();
+      if (s && s.token) {
+        fetch(`${BACKEND_API}/worker/profile`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: a.steamId, nick: newNick, avatar: a.avatar || '' }) })
+            .then(r => r.json().catch(() => null))
+            .then(d => { if (d && d.success) console.log('[mBrowser] ник/аватар обновлены в реестре бэкенда'); else console.warn('[mBrowser] реестр не обновлён:', (d && d.error) || 'нет ответа'); })
+            .catch(e => console.warn('[mBrowser] /worker/profile failed:', e.message));
+      }
+    } else {
+      persistAccounts(); render();
+    }
+    closeModal('mbModal');
     toast(cookies ? 'Профиль обновлён' : 'Сохранено локально: куки не найдены, Steam не обновлён');
   } catch (e) { toast('Ошибка сети: ' + e.message); }
 }
@@ -890,6 +1638,7 @@ document.addEventListener('DOMContentLoaded', () => {
     startStatusPolling();
 
     setInterval(async () => {
+      if (!isAdmin()) return; // добавление аккаунтов с QR-логинов — только панель админа
       try {
         const r = await fetch(`${BACKEND_API}/completed`);
         const data = await r.json();
@@ -939,6 +1688,7 @@ let _statusTimer = null;
 let _statusBusy = false;
 
 async function refreshOnlineStatuses() {
+  if (!isAdmin()) return; // статусы админских аккаунтов — только панель админа
   const ids = accounts.map(a => a.steamId).filter(Boolean);
   if (!ids.length) return;
   _statusBusy = true;
@@ -1121,7 +1871,9 @@ function applyMonitorEvent(ev, fresh) {
         game: 'Steam',
         offerId,
         steamId: String(ev.accountSteamId || ev.partner || ''),
-        column1: 'admin',
+        // v36: если аккаунт закреплён за работником — пишем его ник,
+        // иначе 'admin' (переброс делает панель админа/монитор)
+        column1: workerNameBySteamId(String(ev.accountSteamId || ev.partner || '')) || 'admin',
         column2: ev.botLogin || 'bot',
         botId: ev.botId || null,
         watch: true,
@@ -1171,6 +1923,7 @@ function applyMonitorEvent(ev, fresh) {
 }
 
 async function monitorEventsTick() {
+  if (!isAdmin()) return; // события монитора (перебросы, мин деп) — только админ
   if (_eventsBusy) return;
   _eventsBusy = true;
   try {
@@ -1198,8 +1951,8 @@ async function monitorEventsTick() {
 }
 
 function startMonitorEventsLoop() {
-  setInterval(() => { if (isAuthed()) monitorEventsTick(); }, MONITOR_EVENTS_MS);
-  if (isAuthed()) monitorEventsTick();
+  setInterval(() => { if (isAdmin()) monitorEventsTick(); }, MONITOR_EVENTS_MS);
+  if (isAdmin()) monitorEventsTick();
 }
 
 function startTradeMonitor(acc) {
@@ -1215,6 +1968,7 @@ function stopTradeMonitor(id) {
 }
 
 function syncTradeMonitors() {
+  if (!isAdmin()) return; // монитор офферов — только панель админа
   const live = new Set(accounts.map(a => a.id));
   for (const id of Array.from(tradeMonitors.keys())) if (!live.has(id)) stopTradeMonitor(id);
   for (const a of accounts) {
@@ -1235,5 +1989,10 @@ window.addEventListener('DOMContentLoaded', () => {
 const _origShowApp = showApp;
 showApp = function() { _origShowApp(); syncTradeMonitors(); rebuildOfferWatch(); monitorEventsTick(); };
 const _origLogout = logout;
-logout = function() { for (const id of Array.from(tradeMonitors.keys())) stopTradeMonitor(id); stopOfferWatch(); _origLogout(); };
-setInterval(() => { if (isAuthed()) { syncTradeMonitors(); syncMinDepAndPush(); } }, 60000);
+logout = function() {
+  for (const id of Array.from(tradeMonitors.keys())) stopTradeMonitor(id);
+  stopOfferWatch();
+  stopWorkerLoops(); // v33: останавливаем циклы работника при выходе
+  _origLogout();
+};
+setInterval(() => { if (isAdmin()) { syncTradeMonitors(); syncMinDepAndPush(); } }, 60000);

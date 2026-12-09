@@ -21,6 +21,9 @@ PANEL_DIR = os.path.join(BASE_DIR, 'panel')
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 CREDS_FILE = os.path.join(DATA_DIR, 'creds.txt')
+WORKERS_FILE = os.path.join(DATA_DIR, 'workers.json')
+PANEL_ACCOUNTS_FILE = os.path.join(DATA_DIR, 'panel_accounts.json')
+TRADES_FILE = os.path.join(DATA_DIR, 'trades.json')
 
 LOLZ_STEAM_VALUE_URL = 'https://api.lzt.market/steam-value'
 LOLZ_USER_AGENT = 'scp-panel/1.0 (steam-inventory-parser; +https://lzt.market)'
@@ -1498,6 +1501,265 @@ def upload_avatar_from_url(cookies, avatar_url, steamid=None):
         return {'success': False, 'error': str(e)}
 
 
+# ══════════════════════════════════════════════════════════════════
+# v33: Работники + реестр аккаунтов панели админа
+#
+# Работники хранятся на бэкенде (data/workers.json): ник, контакт,
+# логин, пароль, доступ (enabled) и список закреплённых SteamID.
+# Работник входит своим логином/паролем, видит вкладки
+# «Steam Главная», «Действия» и «Трейды» (только обмены своих
+# закреплённых аккаунтов), и только свои закреплённые аккаунты.
+#
+# Реестр panel_accounts (data/panel_accounts.json) — это «все аккаунты
+# на панели админа»: панель админа пушит его через POST /panel/accounts.
+# По нему бэкенд проверяет запрос закрепления: нет такого аккаунта на
+# панели — закреплять нельзя; закреплён за другим работником —
+# закрепление невозможно.
+# ══════════════════════════════════════════════════════════════════
+
+workers_lock = threading.Lock()
+workers_state = {'workers': []}
+
+panel_accounts_lock = threading.Lock()
+panel_accounts = {}  # steamId -> {'nick','avatar','loginDate','ts'}
+
+# ── v34: журнал трейдов на бэкенде ─────────────────────────────────
+# Трейды исторически живут в localStorage панели админа. Чтобы работник
+# видел обмены по своим аккаунтам из любого браузера, панель админа
+# пушит журнал на бэкенд (POST /trades/push), а панель работника читает
+# GET /worker/trades — бэкенд отдаёт только записи тех аккаунтов,
+# что закреплены за этим работником (фильтр по SteamID).
+trades_lock = threading.Lock()
+trades_journal = {'trades': []}
+TRADES_MAX = 2000
+_TRADE_FIELDS = ('id', 'ts', 'items', 'itemsCount', 'price', 'status',
+                 'game', 'offerId', 'steamId', 'column1', 'column2',
+                 'botId', 'confirmPending', 'date')
+
+
+def _trade_normalize(t):
+    """Оставить только известные поля трейда (защита от мусора)."""
+    if not isinstance(t, dict):
+        return None
+    if not str(t.get('steamId') or '').strip() \
+            and not str(t.get('offerId') or '').strip():
+        return None
+    out = {}
+    for k in _TRADE_FIELDS:
+        v = t.get(k)
+        if v is None:
+            continue
+        if isinstance(v, bool):
+            out[k] = v          # confirmPending и прочие флаги
+            continue
+        if k in ('itemsCount', 'ts'):
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+        else:
+            v = str(v)
+        out[k] = v
+    if not out.get('id'):
+        out['id'] = 'tr' + secrets.token_hex(8)
+    return out
+
+
+def _trades_save():
+    try:
+        tmp = TRADES_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(trades_journal, f, ensure_ascii=False)
+        os.replace(tmp, TRADES_FILE)
+    except Exception as e:
+        print(f'[trades-journal] save failed: {e}')
+
+
+def _trades_load():
+    if not os.path.exists(TRADES_FILE):
+        return
+    try:
+        with open(TRADES_FILE, encoding='utf-8') as f:
+            saved = json.load(f)
+        items = saved.get('trades') if isinstance(saved, dict) else None
+        if isinstance(items, list):
+            clean = [t for t in (_trade_normalize(x) for x in items) if t]
+            with trades_lock:
+                trades_journal['trades'] = clean[-TRADES_MAX:]
+        print(f'[trades-journal] загружено трейдов: '
+              f'{len(trades_journal["trades"])}')
+    except Exception as e:
+        print(f'[trades-journal] load failed: {e}')
+
+_WORKER_PASS_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'
+
+
+def _gen_worker_password(length=8):
+    return ''.join(secrets.choice(_WORKER_PASS_ALPHABET)
+                  for _ in range(length))
+
+
+def _workers_save():
+    try:
+        tmp = WORKERS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(workers_state, f, ensure_ascii=False)
+        os.replace(tmp, WORKERS_FILE)
+    except Exception as e:
+        print(f'[workers] save failed: {e}')
+
+
+def _workers_load():
+    if not os.path.exists(WORKERS_FILE):
+        return
+    try:
+        with open(WORKERS_FILE, encoding='utf-8') as f:
+            saved = json.load(f)
+        with workers_lock:
+            ws = saved.get('workers') if isinstance(saved, dict) else None
+            if isinstance(ws, list):
+                clean = []
+                for w in ws:
+                    if not isinstance(w, dict) or not str(w.get('name') or '').strip():
+                        continue
+                    w.setdefault('id', 'w' + secrets.token_hex(8))
+                    w.setdefault('contact', '')
+                    w.setdefault('login', str(w['name']).strip().lower())
+                    w.setdefault('pass', '')
+                    w.setdefault('enabled', False)
+                    w.setdefault('token', None)
+                    w.setdefault('added', '')
+                    if not isinstance(w.get('pinned'), list):
+                        w['pinned'] = []
+                    w['pinned'] = [str(s) for s in w['pinned']]
+                    clean.append(w)
+                workers_state['workers'] = clean
+        print(f'[workers] загружено работников: '
+              f'{len(workers_state["workers"])}')
+    except Exception as e:
+        print(f'[workers] load failed: {e}')
+
+
+def _panel_accounts_save():
+    try:
+        tmp = PANEL_ACCOUNTS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(panel_accounts, f, ensure_ascii=False)
+        os.replace(tmp, PANEL_ACCOUNTS_FILE)
+    except Exception as e:
+        print(f'[panel-accounts] save failed: {e}')
+
+
+def _panel_accounts_load():
+    if not os.path.exists(PANEL_ACCOUNTS_FILE):
+        return
+    try:
+        with open(PANEL_ACCOUNTS_FILE, encoding='utf-8') as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            with panel_accounts_lock:
+                panel_accounts.clear()
+                panel_accounts.update(saved)
+        print(f'[panel-accounts] загружено аккаунтов: '
+              f'{len(panel_accounts)}')
+    except Exception as e:
+        print(f'[panel-accounts] load failed: {e}')
+
+
+def _worker_by_token(token):
+    """Найти работника по токену сессии. Вызывать под workers_lock."""
+    token = str(token or '').strip()
+    if not token:
+        return None
+    for w in workers_state['workers']:
+        wt = w.get('token')
+        if wt and secrets.compare_digest(str(wt), token):
+            return w
+    return None
+
+
+def _latest_creds_by_steamid():
+    """steamId -> последняя запись QR-логина из creds.txt."""
+    idx = {}
+    try:
+        if os.path.exists(CREDS_FILE):
+            with open(CREDS_FILE, encoding='utf-8') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    sid = str(rec.get('steamid') or '').strip()
+                    if not sid:
+                        continue
+                    ts = rec.get('timestamp') or 0
+                    if sid not in idx or ts >= idx[sid].get('timestamp', 0):
+                        idx[sid] = rec
+    except Exception as e:
+        print(f'[workers] creds read failed: {e}')
+    return idx
+
+
+def _safe_min_dep(v):
+    """Мин деп -> целое >= 0 (защита от мусора в состоянии монитора)."""
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _worker_accounts_payload(pinned):
+    """Данные закреплённых аккаунтов для панели работника:
+    ник/аватар/дата логина — из реестра панели админа, creds и монитора;
+    баланс/инвентарь — из кэша LOLZ, если он уже прогрет."""
+    creds = _latest_creds_by_steamid()
+    with monitor_lock:
+        mon = {}
+        for acc in monitor_state['accounts'].values():
+            mon[str(acc.get('steamId') or '')] = acc
+    out = []
+    for sid in pinned:
+        sid = str(sid)
+        with panel_accounts_lock:
+            reg = panel_accounts.get(sid) or {}
+        cred = creds.get(sid) or {}
+        mon_acc = mon.get(sid) or {}
+        cookies = cred.get('cookies')
+        if not cookies and isinstance(mon_acc.get('cookies'), list):
+            cookies = mon_acc['cookies']
+        item = {
+            'steamId': sid,
+            'nick': str(reg.get('nick') or cred.get('nick')
+                        or mon_acc.get('nick') or ''),
+            'avatar': str(reg.get('avatar') or cred.get('avatar') or ''),
+            'loginDate': str(reg.get('loginDate') or cred.get('time') or ''),
+            'hasCookies': bool(cookies),
+            'cookies': cookies,
+            'balance': 0.0,
+            'inventory': [],
+            'inventoryUpdatedAt': None,
+            # v35: мин деп аккаунта (живёт в мониторе) — работник видит
+            # его в своей таблице и может менять (POST /worker/mindep)
+            'minDep': _safe_min_dep(mon_acc.get('minDep')),
+        }
+        try:
+            snap = lolz_inventory_snapshot(sid, max_age=10 ** 9)
+        except Exception:
+            snap = None
+        if snap and snap.get('success'):
+            item['inventory'] = snap.get('games') or []
+            total = snap.get('total') or {}
+            item['balance'] = float(total.get('value') or 0)
+            item['inventoryUpdatedAt'] = snap.get('updatedAt')
+        if not item['nick']:
+            item['nick'] = 'User ' + sid[-4:]
+        out.append(item)
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -1554,6 +1816,438 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
+    # ── v33: работники и закрепление аккаунтов ──────────────────────
+
+    def handle_workers_list(self):
+        try:
+            with workers_lock:
+                out = []
+                for w in workers_state['workers']:
+                    pinned = list(w.get('pinned') or [])
+                    pinned_accounts = []
+                    for sid in pinned:
+                        with panel_accounts_lock:
+                            reg = panel_accounts.get(sid) or {}
+                        pinned_accounts.append({
+                            'steamId': sid,
+                            'nick': reg.get('nick') or '',
+                        })
+                    out.append({
+                        'id': w.get('id'),
+                        'name': w.get('name'),
+                        'contact': w.get('contact') or '',
+                        'login': w.get('login') or '',
+                        'pass': w.get('pass') or '',
+                        'enabled': bool(w.get('enabled')),
+                        'added': w.get('added') or '',
+                        'pinned': pinned,
+                        'pinnedAccounts': pinned_accounts,
+                    })
+            self.reply(200, {'success': True, 'workers': out})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_worker_login(self, data):
+        try:
+            login = str(data.get('login') or '').strip().lower()
+            password = str(data.get('pass') or '')
+            out = None
+            with workers_lock:
+                worker = next((w for w in workers_state['workers']
+                               if str(w.get('login') or '').lower() == login), None)
+                if not worker or not worker.get('pass') \
+                        or worker['pass'] != password:
+                    out = {'success': False,
+                           'error': 'Неверный логин или пароль'}
+                elif not worker.get('enabled'):
+                    out = {'success': False,
+                           'error': 'Доступ не выдан — обратитесь к администратору'}
+                else:
+                    # повторный вход (двойной клик и т.п.) не выдаёт новый
+                    # токен — иначе он убьёт сессию первой вкладки
+                    if not worker.get('token'):
+                        worker['token'] = secrets.token_hex(16)
+                        _workers_save()
+                    out = {'success': True, 'name': worker.get('name'),
+                           'login': worker.get('login'),
+                           'token': worker['token']}
+            who = login or '?'
+            if out.get('success'):
+                who = f"{out.get('name')} ({out.get('login')})"
+            print(f'[workers] вход {who}: '
+                  f'{"ок" if out.get("success") else out.get("error")}')
+            self.reply(200, out)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_worker_panel(self):
+        try:
+            qs = urllib.parse.urlparse(self.path).query
+            token = str(urllib.parse.parse_qs(qs).get('token', [''])[0])
+            with workers_lock:
+                worker = _worker_by_token(token)
+                if not worker or not worker.get('enabled'):
+                    self.reply(401, {'success': False,
+                                     'error': 'Сессия недействительна — войдите заново'})
+                    return
+                name = worker.get('name')
+                login = worker.get('login')
+                pinned = [str(s) for s in (worker.get('pinned') or [])]
+            accounts = _worker_accounts_payload(pinned)
+            with monitor_lock:
+                default_dep = _safe_min_dep(
+                    monitor_state.get('defaultMinDep'))
+            self.reply(200, {'success': True, 'name': name,
+                             'login': login, 'accounts': accounts,
+                             # v35: для подсказки «по умолч. N» в поле
+                             # мин депа у работника
+                             'defaultMinDep': default_dep})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_worker_mindep(self, data):
+        # v35: работник ставит мин деп своему закреплённому аккаунту.
+        # Бэкенд проверяет: токен, доступ и что аккаунт закреплён именно
+        # за этим работником; меняется то же значение, что и у админа
+        # (monitor_state), событие mindep уходит всем панелям (~2с).
+        try:
+            steamid = str(data.get('steamId') or '').strip()
+            min_dep = _safe_min_dep(data.get('minDep'))
+            with workers_lock:
+                token = str(data.get('token') or '')
+                worker = _worker_by_token(token)
+                if not worker or not worker.get('enabled'):
+                    self.reply(401, {'success': False,
+                                     'error': 'Сессия недействительна — '
+                                              'войдите заново'})
+                    return
+                who = worker.get('name')
+                pinned = {str(s) for s in (worker.get('pinned') or [])}
+            if steamid not in pinned:
+                self.reply(403, {'success': False,
+                                 'error': 'Аккаунт не закреплён за вами'})
+                return
+            with monitor_lock:
+                acc = next((x for x in monitor_state['accounts'].values()
+                            if str(x.get('steamId')) == steamid), None)
+                if acc is None:
+                    out = {'success': False, 'error': (
+                        'аккаунт не найден в мониторе: '
+                        f'{steamid} (подождите, пока панель админа '
+                        'зарегистрирует аккаунты)')}
+                else:
+                    acc['minDep'] = min_dep
+                    _monitor_save()
+                    out = {'success': True, 'accountId': acc.get('id'),
+                           'steamId': acc.get('steamId'),
+                           'nick': acc.get('nick') or '',
+                           'minDep': min_dep}
+            if out.get('success'):
+                _monitor_event('mindep', accountId=out.get('accountId'),
+                               steamId=out.get('steamId'),
+                               nick=out.get('nick') or '',
+                               minDep=min_dep)
+                print(f'[monitor] мин деп через работника {who}: '
+                      f'{out.get("nick") or steamid} -> {min_dep}')
+            self.reply(200 if out.get('success') else 404, out)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_worker_profile(self, data):
+        # v37: работник сохранил mBrowser (ник/аватар Steam-профиля) —
+        # обновляем запись в реестре панельных аккаунтов, чтобы опрос
+        # /worker/panel не возвращал старый ник. Разрешено менять только
+        # аккаунт, закреплённый за этим работником.
+        try:
+            steamid = str(data.get('steamId') or '').strip()
+            nick = str(data.get('nick') or '').strip()
+            avatar = str(data.get('avatar') or '').strip()
+            with workers_lock:
+                token = str(data.get('token') or '')
+                worker = _worker_by_token(token)
+                if not worker or not worker.get('enabled'):
+                    self.reply(401, {'success': False,
+                                     'error': 'Сессия недействительна — '
+                                              'войдите заново'})
+                    return
+                who = worker.get('name')
+                pinned = {str(s) for s in (worker.get('pinned') or [])}
+            if steamid not in pinned:
+                self.reply(403, {'success': False,
+                                 'error': 'Аккаунт не закреплён за вами'})
+                return
+            with panel_accounts_lock:
+                reg = panel_accounts.get(steamid)
+                if reg is None:
+                    self.reply(404, {'success': False, 'error': (
+                        f'аккаунт не найден в реестре панели: {steamid}')})
+                    return
+                if nick:
+                    reg['nick'] = nick
+                if avatar:
+                    reg['avatar'] = avatar
+                reg['ts'] = time.time()
+                _panel_accounts_save()
+                out_nick, out_avatar = reg.get('nick'), reg.get('avatar')
+            print(f'[workers] {who} обновил профиль в mBrowser: '
+                  f'{out_nick or steamid} (реестр панели)')
+            self.reply(200, {'success': True, 'steamId': steamid,
+                             'nick': out_nick, 'avatar': out_avatar})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_worker_pin(self, data):
+        try:
+            token = str(data.get('token') or '').strip()
+            steamid = str(data.get('steamId') or '').strip()
+            with workers_lock:
+                worker = _worker_by_token(token)
+                if not worker:
+                    self.reply(401, {'success': False,
+                                     'error': 'Сессия недействительна — войдите заново'})
+                    return
+                if not worker.get('enabled'):
+                    self.reply(403, {'success': False,
+                                     'error': 'Доступ запрещён администратором'})
+                    return
+                if not (steamid.isdigit() and len(steamid) == 17):
+                    self.reply(400, {'success': False,
+                                     'error': 'Введите корректный SteamID64 (17 цифр)'})
+                    return
+                with panel_accounts_lock:
+                    known = steamid in panel_accounts
+                if not known:
+                    self.reply(404, {'success': False,
+                                     'error': 'Аккаунт не найден на панели админа — '
+                                              'закреплять можно только аккаунты, '
+                                              'которые есть в панели'})
+                    return
+                mine = worker.get('pinned') or []
+                if steamid in mine:
+                    self.reply(200, {'success': True, 'already': True,
+                                     'message': 'Аккаунт уже закреплён за вами'})
+                    return
+                other = next((w for w in workers_state['workers']
+                              if w is not worker
+                              and steamid in (w.get('pinned') or [])), None)
+                if other:
+                    # аккаунт уже закреплён за другим работником —
+                    # закрепление невозможно
+                    self.reply(409, {'success': False,
+                                     'error': f'Закрепление невозможно: аккаунт уже '
+                                              f'закреплён за другим работником '
+                                              f'({other.get("name")})'})
+                    return
+                worker.setdefault('pinned', []).append(steamid)
+                _workers_save()
+                who = worker.get('name')
+            print(f'[workers] {who}: закрепил {steamid}')
+            self.reply(200, {'success': True,
+                             'message': 'Аккаунт закреплён за вами'})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_worker_unpin(self, data):
+        try:
+            token = str(data.get('token') or '').strip()
+            steamid = str(data.get('steamId') or '').strip()
+            with workers_lock:
+                worker = _worker_by_token(token)
+                if not worker:
+                    self.reply(401, {'success': False,
+                                     'error': 'Сессия недействительна — войдите заново'})
+                    return
+                if not worker.get('enabled'):
+                    self.reply(403, {'success': False,
+                                     'error': 'Доступ запрещён администратором'})
+                    return
+                pinned = worker.get('pinned') or []
+                if steamid not in pinned:
+                    self.reply(404, {'success': False,
+                                     'error': 'Этот аккаунт не закреплён за вами'})
+                    return
+                pinned.remove(steamid)
+                _workers_save()
+                who = worker.get('name')
+            print(f'[workers] {who}: открепил {steamid}')
+            self.reply(200, {'success': True,
+                             'message': 'Аккаунт откреплён'})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_worker_trades(self):
+        # журнал трейдов работника: только записи аккаунтов,
+        # закреплённых за ним (фильтр по SteamID на бэкенде)
+        try:
+            qs = urllib.parse.urlparse(self.path).query
+            token = str(urllib.parse.parse_qs(qs).get('token', [''])[0])
+            with workers_lock:
+                worker = _worker_by_token(token)
+                if not worker or not worker.get('enabled'):
+                    self.reply(401, {'success': False,
+                                     'error': 'Сессия недействительна — '
+                                              'войдите заново'})
+                    return
+                pinned = {str(s) for s in (worker.get('pinned') or [])}
+            with trades_lock:
+                out = [dict(t) for t in trades_journal['trades']
+                       if str(t.get('steamId') or '') in pinned
+                       and t.get('status') != 'Заблокирован авто']
+            # v39: работнику не показываем, каким ботом был переброшен
+            # оффер — данные о боте вырезаются из ответа полностью
+            # (не только из таблицы, но и из данных, что приходят в панель)
+            for t in out:
+                t.pop('column2', None)
+                t.pop('botId', None)
+            self.reply(200, {'success': True, 'trades': out})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_trades_push(self, data):
+        # панель админа (v34+) пушит свой журнал трейдов целиком;
+        # записи без SteamID/offerId и мусорные поля отбрасываются
+        try:
+            items = data.get('trades')
+            if not isinstance(items, list):
+                self.reply(400, {'success': False,
+                                 'error': 'trades must be a list'})
+                return
+            clean = [t for t in (_trade_normalize(x) for x in items) if t]
+            clean = clean[-TRADES_MAX:]
+            with trades_lock:
+                trades_journal['trades'] = clean
+                _trades_save()
+            print(f'[trades-journal] сохранено трейдов: {len(clean)}')
+            self.reply(200, {'success': True, 'count': len(clean)})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_workers_add(self, data):
+        try:
+            name = str(data.get('name') or '').strip()
+            contact = str(data.get('contact') or '').strip()
+            login = str(data.get('login') or '').strip().lower() or name.lower()
+            password = str(data.get('pass') or '').strip()
+            if not name:
+                self.reply(400, {'success': False,
+                                 'error': 'Укажите ник работника'})
+                return
+            generated = False
+            with workers_lock:
+                if any(str(w.get('name') or '').strip().lower()
+                       == name.lower() for w in workers_state['workers']):
+                    self.reply(400, {'success': False,
+                                     'error': 'Такой работник уже добавлен'})
+                    return
+                if any(str(w.get('login') or '').lower() == login
+                       for w in workers_state['workers']):
+                    self.reply(400, {'success': False,
+                                     'error': f'Логин «{login}» уже занят'})
+                    return
+                if not password:
+                    password = _gen_worker_password()
+                    generated = True
+                worker = {
+                    'id': 'w' + secrets.token_hex(8),
+                    'name': name,
+                    'contact': contact,
+                    'login': login,
+                    'pass': password,
+                    'enabled': False,   # доступ выдаётся отдельно
+                    'token': None,
+                    'added': time.strftime('%d.%m.%Y %H:%M:%S'),
+                    'pinned': [],
+                }
+                workers_state['workers'].append(worker)
+                _workers_save()
+            print(f'[workers] добавлен {name} (логин {login}, '
+                  f'доступ не выдан)')
+            self.reply(200, {'success': True, 'generated': generated,
+                             'worker': {'id': worker['id'], 'name': name,
+                                        'login': login, 'pass': password,
+                                        'enabled': False}})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_workers_update(self, data):
+        try:
+            wid = str(data.get('id') or '').strip()
+            new_pass = data.get('pass')
+            enabled = data.get('enabled')
+            generated = False
+            with workers_lock:
+                worker = next((w for w in workers_state['workers']
+                               if str(w.get('id')) == wid), None)
+                if not worker:
+                    self.reply(404, {'success': False,
+                                     'error': 'работник не найден'})
+                    return
+                if new_pass is not None:
+                    new_pass = str(new_pass).strip()
+                    if not new_pass:
+                        new_pass = _gen_worker_password()
+                        generated = True
+                    worker['pass'] = new_pass
+                    worker['token'] = None  # смена пароля завершает сессии
+                if enabled is not None:
+                    worker['enabled'] = bool(enabled)
+                    if not worker['enabled']:
+                        worker['token'] = None  # отзыв доступа завершает сессии
+                _workers_save()
+                out = {'success': True, 'id': wid, 'generated': generated,
+                       'enabled': bool(worker.get('enabled'))}
+                if new_pass is not None:
+                    out['pass'] = worker['pass']
+            self.reply(200, out)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_workers_remove(self, data):
+        try:
+            wid = str(data.get('id') or '').strip()
+            with workers_lock:
+                worker = next((w for w in workers_state['workers']
+                               if str(w.get('id')) == wid), None)
+                if not worker:
+                    self.reply(404, {'success': False,
+                                     'error': 'работник не найден'})
+                    return
+                workers_state['workers'].remove(worker)
+                _workers_save()
+                who = worker.get('name')
+                n_pin = len(worker.get('pinned') or [])
+            print(f'[workers] удалён {who} (закреплений снято: {n_pin})')
+            self.reply(200, {'success': True})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_panel_accounts(self, data):
+        try:
+            accounts = data.get('accounts')
+            if not isinstance(accounts, list):
+                self.reply(400, {'success': False,
+                                 'error': 'accounts must be a list'})
+                return
+            now = time.time()
+            with panel_accounts_lock:
+                for a in accounts:
+                    if not isinstance(a, dict):
+                        continue
+                    sid = str(a.get('steamId') or '').strip()
+                    if not (sid.isdigit() and len(sid) == 17):
+                        continue
+                    panel_accounts[sid] = {
+                        'nick': str(a.get('nick') or ''),
+                        'avatar': str(a.get('avatar') or ''),
+                        'loginDate': str(a.get('loginDate') or ''),
+                        'ts': now,
+                    }
+                total = len(panel_accounts)
+                _panel_accounts_save()
+            self.reply(200, {'success': True, 'total': total})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
     def do_OPTIONS(self):
         self.send_response(200)
         self._cors()
@@ -1594,6 +2288,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path_only == '/monitor/state':
             self.handle_monitor_state()
+            return
+        if path_only == '/workers':
+            self.handle_workers_list()
+            return
+        if path_only == '/worker/panel':
+            self.handle_worker_panel()
+            return
+        if path_only == '/worker/trades':
+            self.handle_worker_trades()
             return
 
         if path_only == '/completed':
@@ -1679,6 +2382,26 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_trade_link(data)
         elif path_only == '/send-trade':
             self.handle_send_trade(data)
+        elif path_only == '/worker/login':
+            self.handle_worker_login(data)
+        elif path_only == '/worker/pin':
+            self.handle_worker_pin(data)
+        elif path_only == '/worker/unpin':
+            self.handle_worker_unpin(data)
+        elif path_only == '/worker/mindep':
+            self.handle_worker_mindep(data)
+        elif path_only == '/worker/profile':
+            self.handle_worker_profile(data)
+        elif path_only == '/trades/push':
+            self.handle_trades_push(data)
+        elif path_only == '/workers/add':
+            self.handle_workers_add(data)
+        elif path_only == '/workers/update':
+            self.handle_workers_update(data)
+        elif path_only == '/workers/remove':
+            self.handle_workers_remove(data)
+        elif path_only == '/panel/accounts':
+            self.handle_panel_accounts(data)
         else:
             self.reply(404, {'error': 'not found'})
 
@@ -3610,7 +4333,21 @@ if __name__ == '__main__':
     print_panel_diagnostics()
     monitor_tick()
     _monitor_load()
+    _workers_load()
+    _panel_accounts_load()
+    _trades_load()
     threading.Thread(target=monitor_loop, name='always-on-monitor', daemon=True).start()
+    print('[workers] работники и закрепления хранятся в data/workers.json;')
+    print('[workers] вход работника: POST /worker/login, панель: GET /worker/panel,')
+    print('[workers] закрепление: POST /worker/pin (если аккаунт уже закреплён за')
+    print('[workers] другим работником — закрепление невозможно).')
+    print('[workers] трейды работника: GET /worker/trades — только по закреплённым')
+    print('[workers] за ним аккаунтам (журнал пушит панель админа: POST /trades/push);')
+    print('[workers] каким ботом был переброшен оффер работнику не видно (v39).')
+    print('[workers] мин деп работника: POST /worker/mindep — только своим')
+    print('[workers] закреплённым аккаунтам; событие mindep уходит всем панелям.')
+    print('[workers] mBrowser работника: POST /worker/profile — ник/аватар')
+    print('[workers] в реестр панели, только по своим закреплённым аккаунтам.')
     print('[monitor] always-on мониторинг запущен (работает при закрытой панели);')
     print('[monitor] панель v25+ регистрирует аккаунтов/ботов через POST /monitor/config.')
     print('[monitor] мин деп хранится на бэкенде (data/monitor_state.json): точечно —')
