@@ -174,7 +174,7 @@
  <div class="modalbody">
   <div id="inventoryList"></div>
   <div id="invSummary" style="margin-top:12px;display:flex;flex-direction:column;gap:8px"></div>
-  <div id="inventoryUpdated" style="font-size:11px;color:#8a6f77;margin-top:10px">Цены: LOLZ Market (api.lzt.market) · CS2 / Dota 2 / Rust</div>
+  <div id="inventoryUpdated" style="font-size:11px;color:#8a6f77;margin-top:10px">Цены: локальные файлы Skinport-формата (data/prices) · CS2 / Dota 2 / Rust</div>
   <div class="total"><strong>Общая стоимость</strong><strong id="inventoryTotal">$0.00</strong></div>
  </div>
  <div class="modalfoot"><button class="btn" onclick="refreshInventoryModal()">Обновить цены</button><button class="btn primary" onclick="closeModal('inventoryModal')">Закрыть</button></div>
@@ -187,7 +187,7 @@
  <div class="modalfoot"><button class="btn" onclick="copyTradeLink()">Копировать</button><button class="btn primary" onclick="closeModal('tradeLinkModal')">Закрыть</button></div>
 </div></div>
 <div class="toast" id="toast"></div>
-<script src="app.js?v=39"></script>
+<script src="app.js?v=41"></script>
 <script>
  if (typeof attemptLogin !== 'function') {
   window.attemptLogin = function () {

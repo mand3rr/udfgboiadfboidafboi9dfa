@@ -9,7 +9,7 @@ const WORKER_NOTES_KEY = 'scp_worker_notes_v1';
 const API_BASE_URL = '/api';
 const BACKEND_API = 'http://localhost:8082';
 
-console.log('[scp] app.js v39 loaded (у работника в трейдах не видно, каким ботом был переброшен оффер: столбца «Бот» нет, а /worker/trades не присылает данные о боте)');
+console.log('[scp] app.js v40 loaded (цены инвентаря считаются из локальных файлов Skinport-формата в data/prices/, без LOLZTEAM API)');
 
 const ICONS = {
   cookie: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11.496 2c.324-.016.558.292.529.615a4 4 0 0 0 4.235 4.368.713.713 0 0 1 .758.757 4 4 0 0 0 4.366 4.237c.323-.03.63.204.614.527a10 10 0 0 1-2.915 6.566A1 1 0 1 1 4.93 4.918 10 10 0 0 1 11.496 2"/><path d="M11 17h.01"/><path d="M12 12h.01"/><path d="M16 16h.01"/><path d="M16 3h.01"/><path d="M21 4h.01"/><path d="M21 8h.01"/><path d="M7 14h.01"/><path d="M9 8h.01"/></svg>',
@@ -546,7 +546,7 @@ function applyInventoryData(acc, data) {
 async function fetchInventory(steamid, opts = {}) {
   if (!steamid || steamid === '0' || invLoading.has(steamid)) return null;
   invLoading.add(steamid);
-  if (opts.showToast) toast('Парсинг инвентаря (LOLZTEAM): CS2, Dota 2, Rust...');
+  if (opts.showToast) toast('Парсинг инвентаря (Steam + файлы цен): CS2, Dota 2, Rust...');
   try {
     const res = await fetch(`${BACKEND_API}/inventory`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamid, force: !!opts.force }) });
     const data = await res.json().catch(() => ({}));
@@ -567,7 +567,8 @@ function renderInventoryModal(a) {
       <div>
         <strong>${escapeHtml(g.game)}</strong>
         <small>Трейдбл: <b style="color:#7ee0a3">${Number(g.tradableCount || 0)}</b> шт · ${money(g.tradableValue)}&nbsp;&nbsp;·&nbsp;&nbsp;Антрейдбл: <b style="color:#ffb36b">${Number(g.untradableCount || 0)}</b> шт</small>
-        ${g.error ? `<div style="font-size:11px;color:#ff8f9c;margin-top:2px">LOLZ: ${escapeHtml(g.error)}</div>` : ''}
+        ${Number(g.unpricedCount || 0) > 0 ? `<div style="font-size:11px;color:#e8c46f;margin-top:2px">Без цены в файле: ${Number(g.unpricedCount || 0)} шт (в сумме не учтены)</div>` : ''}
+        ${g.error ? `<div style="font-size:11px;color:#ff8f9c;margin-top:2px">${escapeHtml(g.error)}</div>` : ''}
       </div>
       <span class="gamevalue">${money(g.value)}</span>
     </div>`).join('') : '<div class="empty" style="height:100px;padding:28px">Нет данных об инвентаре.</div>';
@@ -579,8 +580,8 @@ function renderInventoryModal(a) {
     <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098"><span>Антрейдбл предметы</span><b style="color:#ffb36b">${t.untradableCount} шт</b></div>` : '';
   const upd = $('inventoryUpdated');
   if (upd) upd.textContent = a.inventoryUpdatedAt
-      ? 'Цены: LOLZ Market · обновлено ' + new Date(a.inventoryUpdatedAt).toLocaleString()
-      : 'Цены: LOLZ Market (api.lzt.market) · CS2 / Dota 2 / Rust';
+      ? 'Цены: локальные файлы (data/prices) · обновлено ' + new Date(a.inventoryUpdatedAt).toLocaleString()
+      : 'Цены: локальные файлы Skinport-формата (data/prices) · CS2 / Dota 2 / Rust';
 }
 
 function openInventory(id) {
@@ -1144,7 +1145,7 @@ function wOpenInventory(sid) {
 async function wFetchInventory(steamid, opts = {}) {
   if (!steamid || steamid === '0' || invLoading.has(steamid)) return null;
   invLoading.add(steamid);
-  if (opts.showToast) toast('Парсинг инвентаря (LOLZTEAM): CS2, Dota 2, Rust...');
+  if (opts.showToast) toast('Парсинг инвентаря (Steam + файлы цен): CS2, Dota 2, Rust...');
   try {
     const res = await fetch(`${BACKEND_API}/inventory`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamid, force: !!opts.force }) });
     const data = await res.json().catch(() => ({}));
@@ -1866,9 +1867,12 @@ function applyMonitorEvent(ev, fresh) {
       window.addSteamTrade && window.addSteamTrade({
         items: (ev.itemsCount != null ? `${ev.itemsCount} шт.` : '—'),
         itemsCount: (ev.itemsCount != null ? Number(ev.itemsCount) : null),
-        price: '—',
+        // v40: цена шмоток в трейде и игра — из события монитора
+        // (бэкенд считает по market_hash_name из data/prices/),
+        // а не заглушки '—'/'Steam'
+        price: String(ev.price || '') || '—',
         status: 'SENT',
-        game: 'Steam',
+        game: String(ev.game || '') || '—',
         offerId,
         steamId: String(ev.accountSteamId || ev.partner || ''),
         // v36: если аккаунт закреплён за работником — пишем его ник,

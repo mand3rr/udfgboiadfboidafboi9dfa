@@ -25,24 +25,51 @@ WORKERS_FILE = os.path.join(DATA_DIR, 'workers.json')
 PANEL_ACCOUNTS_FILE = os.path.join(DATA_DIR, 'panel_accounts.json')
 TRADES_FILE = os.path.join(DATA_DIR, 'trades.json')
 
-LOLZ_STEAM_VALUE_URL = 'https://api.lzt.market/steam-value'
-LOLZ_USER_AGENT = 'scp-panel/1.0 (steam-inventory-parser; +https://lzt.market)'
-LOLZ_TOKEN_FILE = os.path.join(DATA_DIR, 'lolz_token.txt')
-LOLZ_CURRENCY = 'usd'
-LOLZ_INV_CACHE_TTL = 300
-LOLZ_ERROR_CACHE_TTL = 60
-LOLZ_MIN_INTERVAL = 3.2
-LOLZ_PARSE_WAIT = 150
-LOLZ_GAMES = [
+# --- Цены инвентаря: локальные файлы (Skinport-формат) вместо LOLZTEAM API ---
+# Файлы цен кладутся в data/prices/ рядом с backend.py (расширение .json или .txt):
+#   730.json / cs2.json / csgo.json   — CS2
+#   570.json / dota2.json / dota.json — Dota 2
+#   252490.json / rust.json           — Rust
+# Формат — JSON-массив объектов Skinport:
+#   [{"market_hash_name":"XM1014 | ... (Field-Tested)","suggested_price":8.72,
+#     "min_price":7.69,"max_price":43.94,"mean_price":18.6,"median_price":15.44,
+#     "quantity":29, ...}, ...]
+# Игра определяется по имени файла, а если имя не подходит — по содержимому
+# (у Rust в item_page/market_page есть /rust/, у Dota 2 — /dota2/, у CS2 —
+# ссылки без префикса игры). Если файлов для игры несколько — берётся самый
+# свежий по дате изменения.
+PRICES_DIR = os.path.join(DATA_DIR, 'prices')
+os.makedirs(PRICES_DIR, exist_ok=True)
+# Какое поле файла цен считать ценой предмета (первое непустое по цепочке):
+#   suggested_price -> min_price -> median_price -> mean_price
+# Меняется через env PRICE_FIELD (suggested_price|min_price|median_price|mean_price|max_price).
+PRICE_FIELD_ENV = 'PRICE_FIELD'
+PRICE_FIELD_DEFAULT = 'suggested_price'
+PRICE_FIELD_FALLBACKS = ('min_price', 'median_price', 'mean_price')
+STEAM_INVENTORY_URL = 'https://steamcommunity.com/inventory/{steamid}/{appid}/2'
+# ВАЖНО: Steam отдаёт HTTP 400, если count > 2500 (проверено: 2000/2500 -> 200,
+# 3000/5000 -> 400). Поэтому страницы по 2000 предметов, дальше — start_assetid.
+STEAM_INV_PAGE_SIZE = 2000
+STEAM_INV_MAX_PAGES = 10
+INV_CACHE_TTL = 300
+INV_ERROR_CACHE_TTL = 60
+INV_MIN_GAME_INTERVAL = 1.0
+INV_PARSE_WAIT = 150
+INV_GAMES = [
     ('730', 'CS2'),
     ('570', 'Dota 2'),
     ('252490', 'Rust'),
 ]
 
-lolz_inv_cache = {}
-lolz_inv_inflight = {}
-lolz_inv_state_lock = threading.Lock()
-_lolz_last_call = [0.0]
+inv_cache = {}
+inv_inflight = {}
+inv_state_lock = threading.Lock()
+
+# Кэш файлов цен: app_id -> {'key': (path, mtime, size), 'prices': {name: float}}
+price_files_cache = {}
+# Кэш автоопределения игры по содержимому файла: (path, mtime, size) -> app_id
+price_detect_cache = {}
+price_files_lock = threading.Lock()
 
 STATUS_CACHE_TTL = 20
 STATUS_FAIL_COOLDOWN = 60
@@ -858,173 +885,440 @@ def fetch_profile(steamid, cookies=None):
     return {'nick': '', 'avatar': ''}
 
 
-def get_lolz_token(override=None):
-    if override and str(override).strip():
-        return str(override).strip()
-    env = os.environ.get('LOLZTEAM_TOKEN', '')
-    if env.strip():
-        return env.strip()
+def _price_field_chain():
+    """Цепочка полей файла цен: первое непустое считается ценой предмета.
+    suggested_price есть у всех предметов Skinport (даже без listings),
+    поэтому всегда последний резерв."""
+    field = (os.environ.get(PRICE_FIELD_ENV) or '').strip().lower()
+    if field:
+        rest = tuple(f for f in PRICE_FIELD_FALLBACKS if f != field)
+        if field != PRICE_FIELD_DEFAULT and PRICE_FIELD_DEFAULT not in rest:
+            rest = rest + (PRICE_FIELD_DEFAULT,)
+        return (field,) + rest
+    return (PRICE_FIELD_DEFAULT,) + PRICE_FIELD_FALLBACKS
+
+
+def _price_file_entries():
+    """Файлы цен в data/prices/: [(path, fname)] — .json и .txt."""
     try:
-        with open(LOLZ_TOKEN_FILE, encoding='utf-8') as f:
-            t = f.read().strip()
-            if t:
-                return t
+        names = sorted(os.listdir(PRICES_DIR))
+    except Exception:
+        return []
+    out = []
+    for name in names:
+        if name.startswith('.'):
+            continue
+        if not name.lower().endswith(('.json', '.txt')):
+            continue
+        path = os.path.join(PRICES_DIR, name)
+        if os.path.isfile(path):
+            out.append((path, name))
+    return out
+
+
+def _price_file_key(path):
+    """(path, mtime, size) — чтобы заметить замену файла без перезапуска."""
+    try:
+        st = os.stat(path)
+        return (path, int(st.st_mtime), st.st_size)
+    except Exception:
+        return None
+
+
+def _detect_app_id_by_name(fname):
+    low = fname.lower()
+    if '252490' in low or 'rust' in low:
+        return '252490'
+    if '570' in low or 'dota' in low:
+        return '570'
+    if '730' in low or 'cs2' in low or 'csgo' in low or 'counter' in low:
+        return '730'
+    return None
+
+
+def _detect_app_id_by_content(path, key):
+    """Игра по содержимому файла: у Rust в item_page/market_page есть /rust/,
+    у Dota 2 — /dota2/, у CS2 ссылки без префикса игры. Понимает и
+    steamcommunity-ссылки market/listings/<appid>/."""
+    app_id = price_detect_cache.get(key)
+    if app_id is not None:
+        return app_id
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            sample = f.read(300000).lower()
+    except Exception:
+        return None
+    app_id = None
+    if '/rust/' in sample or 'market/listings/252490/' in sample:
+        app_id = '252490'
+    elif '/dota2/' in sample or 'market/listings/570/' in sample:
+        app_id = '570'
+    elif ('skinport.com/item/' in sample or 'market_hash_name' in sample
+          or 'market/listings/730/' in sample):
+        app_id = '730'
+    price_detect_cache[key] = app_id
+    return app_id
+
+
+def _load_price_file(path, chain):
+    """Читает файл цен (Skinport-формат) -> {market_hash_name: цена USD}.
+    Предмету без цены в файле (все поля null) ставится 0.0."""
+    with open(path, encoding='utf-8') as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        # допускаем обёртки {"items": [...]} / {"data": [...]} / {"prices": [...]}
+        for k in ('items', 'data', 'prices'):
+            if isinstance(data.get(k), list):
+                data = data[k]
+                break
+    if not isinstance(data, list):
+        raise ValueError('ожидался JSON-массив предметов (Skinport-формат)')
+    prices = {}
+    for it in data:
+        if not isinstance(it, dict):
+            continue
+        name = it.get('market_hash_name') or it.get('market_name') or it.get('name')
+        if not name:
+            continue
+        price = None
+        for field in chain:
+            v = it.get(field)
+            if v is None:
+                continue
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                continue
+            if v >= 0:
+                price = v
+                break
+        prices[str(name)] = price if price is not None else 0.0
+    return prices
+
+
+def load_prices_for_app(app_id):
+    """{market_hash_name: цена} для игры (app_id). Кэш по (mtime, size) файла
+    и цепочке полей цены — при замене файла в data/prices/ или смене env
+    PRICE_FIELD значения подхватываются без перезапуска."""
+    app_id = str(app_id)
+    with price_files_lock:
+        entries = _price_file_entries()
+        candidates = [(p, n) for p, n in entries
+                      if _detect_app_id_by_name(n) == app_id]
+        if not candidates:
+            # по имени файла игру не определили — смотрим содержимое
+            for p, n in entries:
+                key = _price_file_key(p)
+                if key and _detect_app_id_by_content(p, key) == app_id:
+                    candidates.append((p, n))
+        if not candidates:
+            price_files_cache.pop(app_id, None)
+            return {}
+        # несколько подходящих файлов — берём самый свежий по mtime
+        try:
+            path, fname = max(candidates, key=lambda pn: os.path.getmtime(pn[0]))
+        except Exception:
+            return {}
+        file_key = _price_file_key(path)
+        if file_key is None:
+            return {}
+        chain = _price_field_chain()
+        key = (file_key, chain)
+        cached = price_files_cache.get(app_id)
+        if cached and cached['key'] == key:
+            return cached['prices']
+        try:
+            prices = _load_price_file(path, chain)
+        except Exception as e:
+            print(f'[prices] не удалось прочитать {fname}: {e}')
+            price_files_cache.pop(app_id, None)
+            return {}
+        price_files_cache[app_id] = {'key': key, 'prices': prices}
+        print(f"[prices] {fname}: {len(prices)} предметов (app {app_id}, "
+              f"цена по цепочке {' -> '.join(chain)})")
+        return prices
+
+
+def prices_available():
+    """Есть ли вообще файлы цен в data/prices/."""
+    return bool(_price_file_entries())
+
+
+# v40: имена игр для графы Game во вкладке «Трейды» (по appid предмета)
+GAME_TITLES = {
+    730: 'CS2',
+    570: 'Dota 2',
+    252490: 'Rust',
+}
+
+
+def _offer_game_title(appid):
+    """Игра оффера по appid: CS2 / Dota 2 / Rust, иначе сама цифра appid."""
+    try:
+        appid = int(appid or 0)
+    except (TypeError, ValueError):
+        appid = 0
+    if appid in GAME_TITLES:
+        return GAME_TITLES[appid]
+    return str(appid) if appid else ''
+
+
+def _offer_price_and_game(detailed_items):
+    """Цена и игра предметов оффера (для журнала Trades, v40).
+
+    По market_hash_name предмета берём цену из того же локального файла
+    цен data/prices/ (Skinport-формат), что и для инвентарей; игра — по
+    appid предметов. Возвращает (price_str, game_str, unpriced_count):
+    price_str вида '$12.34', '—' если цены нет/не найдены вовсе.
+    unpriced_count — предметов без цены в файле (не учтены в сумме)."""
+    if not detailed_items:
+        return '', '', 0
+    total = 0.0
+    unpriced = 0
+    games = {}
+    for it in detailed_items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            amount = int(it.get('amount') or 1)
+        except (TypeError, ValueError):
+            amount = 1
+        appid = it.get('appid') or 0
+        games[appid] = games.get(appid, 0) + amount
+        name = str(it.get('name') or '')
+        if not name:
+            unpriced += amount
+            continue
+        price = load_prices_for_app(appid).get(name)
+        if price is None:
+            unpriced += amount
+            continue
+        total += float(price) * amount
+    # игра оффера — по большинству предметов (штук), у смешанного
+    # оффера несколько игр не показываем
+    game_appid = max(games, key=games.get) if games else 0
+    price_str = ('$' + format(round(total, 2), '.2f')) if total > 0 else '—'
+    return price_str, _offer_game_title(game_appid), unpriced
+
+
+def _inventory_cookies(steamid):
+    """Куки аккаунта (QR-логин из creds.txt или монитор) — если есть, Steam
+    отдаёт инвентарь даже при приватных настройках приватности."""
+    try:
+        cred = _latest_creds_by_steamid().get(str(steamid)) or {}
+        cookies = cred.get('cookies')
+        if isinstance(cookies, list) and cookies:
+            return cookies
     except Exception:
         pass
-    return ''
+    try:
+        with monitor_lock:
+            acc = monitor_state['accounts'].get(str(steamid)) or {}
+        cookies = acc.get('cookies')
+        if isinstance(cookies, list) and cookies:
+            return cookies
+    except Exception:
+        pass
+    return None
 
 
-def lolz_throttle():
-    while True:
-        with lolz_inv_state_lock:
-            now = time.time()
-            wait = _lolz_last_call[0] + LOLZ_MIN_INTERVAL - now
-            if wait <= 0:
-                _lolz_last_call[0] = now
-                return
-        time.sleep(max(wait, 0.05))
+def steam_fetch_inventory(steamid, app_id, cookies=None):
+    """Инвентарь игры напрямую из Steam (публичный community-инвентарь).
+    cookies — куки аккаунта, если есть (см. _inventory_cookies): тогда Steam
+    отдаёт инвентарь и при приватной приватности.
+    Возвращает {'ok': True, 'items': [...], 'assetCount': N} или
+    {'ok': False, 'error': '...'}."""
+    url = STEAM_INVENTORY_URL.format(steamid=steamid, appid=app_id)
+    headers = {'User-Agent': HEADERS['User-Agent'],
+               'Accept': 'application/json',
+               'Referer': 'https://steamcommunity.com/'}
+    if cookies:
+        cookie_header = _cookies_to_header(cookies)
+        if cookie_header:
+            headers['Cookie'] = cookie_header
 
-
-def lolz_fetch_game(token, steamid, app_id, force=False):
-    params = {'link': str(steamid), 'app_id': app_id, 'currency': LOLZ_CURRENCY}
-    if force:
-        params['ignore_cache'] = 'true'
-
-    def _err_from(body, r):
-        if isinstance(body, dict):
-            errs = body.get('errors')
-            if isinstance(errs, list) and errs:
-                return str(errs[0])
-            for k in ('detail', 'error', 'message'):
-                if body.get(k):
-                    return str(body.get(k))
-        snippet = (r.text or '').strip().replace('\r', ' ').replace('\n', ' ')[:200]
-        return f'HTTP {r.status_code}' + (f': {snippet}' if snippet else '')
-
-    def _waf_blocked(r):
-        return r.status_code == 403 and 'application/json' not in (
-            r.headers.get('Content-Type') or '').lower()
-
-    headers = {
-        'Authorization': f'Bearer {token}',
-        'Accept': 'application/json',
-        'User-Agent': LOLZ_USER_AGENT,
-    }
-
-    def _extract(r):
-        try:
-            return r.json()
-        except Exception:
-            return None
-
-    last_err = 'lolz api error'
-    for attempt in range(3):
-        lolz_throttle()
-        try:
-            r = cffi_requests.get(LOLZ_STEAM_VALUE_URL, params=params,
-                                  headers=headers, impersonate='chrome', timeout=30)
-            body = _extract(r)
-            if _waf_blocked(r) and attempt == 0:
-                lolz_throttle()
-                r = requests.get(LOLZ_STEAM_VALUE_URL, params=params,
-                                 headers=headers, timeout=30)
-                body = _extract(r)
-            if body is None:
-                lolz_throttle()
-                r = requests.get(LOLZ_STEAM_VALUE_URL, params=params,
-                                 headers=headers, timeout=30)
-                body = _extract(r)
-
-            if r.status_code == 200 and isinstance(body, dict) \
-                    and body.get('data') is not None:
-                return {'ok': True, 'data': body.get('data') or {}}
-
-            err = _err_from(body, r)
-            if r.status_code == 429 and attempt < 2:
-                last_err = err + ' (rate limit, retry)'
-                time.sleep(3)
+    assets = []
+    descriptions = []
+    total = 0
+    start_assetid = None
+    for _page in range(STEAM_INV_MAX_PAGES):
+        params = {'l': 'english', 'count': STEAM_INV_PAGE_SIZE}
+        if start_assetid:
+            params['start_assetid'] = start_assetid
+        resp = None
+        last_err = 'steam error'
+        for attempt in range(3):
+            try:
+                r = requests.get(url, params=params, headers=headers, timeout=30)
+            except Exception as e:
+                last_err = str(e)
+                time.sleep(1 + attempt)
                 continue
-            return {'ok': False, 'error': err}
-        except Exception as e:
-            last_err = str(e)
-            if attempt < 2:
-                time.sleep(1)
-    return {'ok': False, 'error': last_err}
+            if r.status_code in (401, 429):
+                # 401 (с телом null) и 429 — рейт-лимит Steam по IP,
+                # а НЕ приватный инвентарь: ретраим с паузой
+                last_err = ('слишком много запросов к Steam '
+                            f'(HTTP {r.status_code}) — подождите пару минут')
+                time.sleep(5 + 5 * attempt)
+                continue
+            if r.status_code == 400:
+                # Steam отвечает 400 на невалидные параметры (count > 2500,
+                # битый start_assetid) — ретраи бессмысленны
+                return {'ok': False,
+                        'error': 'Steam отклонил запрос (HTTP 400)'}
+            if r.status_code == 403:
+                # классический ответ Steam для приватного инвентаря
+                # (с куками владельца Steam отдаёт инвентарь и при приватном)
+                return {'ok': False,
+                        'error': 'инвентарь скрыт (HTTP 403) — в настройках '
+                                  'приватности Steam стоит "Инвентарь: '
+                                  'только я/друзья", а куки аккаунта '
+                                  'не действуют'}
+            if r.status_code == 404:
+                return {'ok': False,
+                        'error': 'инвентарь не найден (HTTP 404) — профиль '
+                                  'не существует или инвентарь скрыт'}
+            if r.status_code != 200:
+                # 5xx и прочее — пробуем ещё раз
+                last_err = f'HTTP {r.status_code}'
+                time.sleep(1 + attempt)
+                continue
+            resp = r
+            break
+        if resp is None:
+            return {'ok': False, 'error': f'steam: {last_err}'}
+
+        try:
+            body = resp.json()
+        except Exception:
+            return {'ok': False, 'error': 'steam: некорректный ответ (не JSON)'}
+
+        if body is None:
+            # Steam отдаёт JSON null у приватных инвентарей
+            return {'ok': False, 'error': 'инвентарь приватный или пустой'}
+        if isinstance(body, dict) and body.get('success') is False:
+            err = str(body.get('Error') or 'инвентарь недоступен')
+            return {'ok': False, 'error': f'steam: {err}'}
+
+        page_assets = (body.get('assets') or []) if isinstance(body, dict) else []
+        page_desc = (body.get('descriptions') or []) if isinstance(body, dict) else []
+        assets.extend(page_assets)
+        descriptions.extend(page_desc)
+        try:
+            body_total = int(body.get('total_inventory_count') or 0)
+        except (TypeError, ValueError):
+            body_total = 0
+        total = max(total, body_total)
+
+        if not page_assets:
+            break
+        if total and len(assets) >= total:
+            break
+        start_assetid = str(page_assets[-1].get('assetid') or '')
+        if not start_assetid:
+            break
+        time.sleep(0.4)
+
+    desc_map = {}
+    for d in descriptions:
+        if not isinstance(d, dict):
+            continue
+        desc_map[(str(d.get('classid') or ''), str(d.get('instanceid') or ''))] = d
+
+    items = []
+    merged = {}
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        key = (str(a.get('classid') or ''), str(a.get('instanceid') or ''))
+        try:
+            amount = int(a.get('amount') or 1)
+        except (TypeError, ValueError):
+            amount = 1
+        if key in merged:
+            merged[key]['amount'] += amount
+            continue
+        d = desc_map.get(key) or {}
+        it = {
+            'name': str(d.get('market_hash_name') or d.get('market_name') or ''),
+            'amount': amount,
+            'tradable': bool(d.get('tradable')),
+            'marketable': bool(d.get('marketable')),
+        }
+        merged[key] = it
+        items.append(it)
+    return {'ok': True, 'items': items, 'assetCount': total or len(assets)}
 
 
-def lolz_sum_game(data):
+def _sum_game_from_files(title, steam_items, prices):
+    """Стоимость игры: предметы из Steam, цены из локального файла."""
     tradable_count = 0
     untradable_count = 0
     tradable_value = 0.0
     all_value = 0.0
     item_count = 0
+    unpriced_count = 0
 
-    items = data.get('items') or {}
-    if isinstance(items, dict):
-        iterable = items.values()
-    elif isinstance(items, list):
-        iterable = items
-    else:
-        iterable = []
-    for it in iterable:
-        if not isinstance(it, dict):
-            continue
+    for it in steam_items:
         try:
-            cnt = int(it.get('count') or 0)
+            cnt = int(it.get('amount') or 0)
         except (TypeError, ValueError):
             cnt = 0
-        try:
-            price = float(it.get('price') or 0)
-        except (TypeError, ValueError):
+        name = it.get('name') or ''
+        price = prices.get(name) if name else None
+        if price is None:
+            # предмета нет в файле цен — учитываем штуками, но без цены
+            unpriced_count += cnt
             price = 0.0
         item_count += cnt
-        all_value += price * cnt
+        val = price * cnt
+        all_value += val
         if it.get('tradable'):
             tradable_count += cnt
-            tradable_value += price * cnt
+            tradable_value += val
         else:
             untradable_count += cnt
 
-    value = data.get('totalValue')
-    try:
-        value = float(value) if value is not None else all_value
-    except (TypeError, ValueError):
-        value = all_value
-
     return {
-        'value': round(value, 2),
+        'game': title,
+        'value': round(all_value, 2),
         'itemCount': item_count,
         'tradableCount': tradable_count,
         'untradableCount': untradable_count,
         'tradableValue': round(tradable_value, 2),
+        'unpricedCount': unpriced_count,
     }
 
 
-def lolz_parse_inventory(steamid, force=False, token_override=None):
-    token = get_lolz_token(token_override)
-    if not token:
-        return {'success': False,
-                'error': 'LOLZTEAM token not found — создайте токен (scope "market") '
-                         'на https://lzt.market/account/api и положите его в '
-                         'data/lolz_token.txt (или env LOLZTEAM_TOKEN)'}
-
+def parse_inventory_files(steamid, force=False):
+    """Инвентарь всех игр: предметы из Steam (прямой запрос community-
+    инвентаря, по кукам аккаунта если есть), цены — из локальных файлов
+    в data/prices/ (Skinport-формат). Формат ответа тот же, что был у LOLZ,
+    чтобы панель не пришлось менять; дополнительно: priceSource=files и
+    unpricedCount (штук без цены в файле)."""
+    cookies = _inventory_cookies(steamid)
     games = []
-    for app_id, title in LOLZ_GAMES:
-        res = lolz_fetch_game(token, steamid, app_id, force=force)
+    for idx, (app_id, title) in enumerate(INV_GAMES):
+        res = steam_fetch_inventory(steamid, app_id, cookies=cookies)
         if not res.get('ok'):
             games.append({
                 'game': title,
                 'appId': int(app_id),
                 'value': 0, 'itemCount': 0,
                 'tradableCount': 0, 'untradableCount': 0, 'tradableValue': 0,
-                'error': str(res.get('error') or 'lolz api error'),
+                'unpricedCount': 0,
+                'error': str(res.get('error') or 'steam error'),
             })
-            continue
-        g = lolz_sum_game(res['data'])
-        g['game'] = title
-        g['appTitle'] = res['data'].get('appTitle') or title
-        g['appId'] = int(app_id)
-        games.append(g)
+        else:
+            prices = load_prices_for_app(app_id)
+            g = _sum_game_from_files(title, res.get('items') or [], prices)
+            g['appId'] = int(app_id)
+            if not prices:
+                g['error'] = ('файл цен не найден — положите JSON (Skinport-формат) '
+                              'в data/prices/ (730.json / 570.json / 252490.json)')
+            games.append(g)
+        if idx < len(INV_GAMES) - 1:
+            time.sleep(INV_MIN_GAME_INTERVAL)
 
     total = {
         'value': round(sum(g.get('value', 0) for g in games), 2),
@@ -1042,78 +1336,92 @@ def lolz_parse_inventory(steamid, force=False, token_override=None):
         'success': True,
         'steamid': str(steamid),
         'currency': 'USD',
+        'priceSource': 'files',
         'games': games,
         'total': total,
         'updatedAt': int(time.time() * 1000),
     }
 
 
-def _lolz_cache_store(steamid, result):
+def _inventory_cache_store(steamid, result):
     ok = bool(result.get('success'))
-    with lolz_inv_state_lock:
-        lolz_inv_cache[str(steamid)] = {
+    with inv_state_lock:
+        inv_cache[str(steamid)] = {
             'ts': time.time(),
             'result': result,
-            'ttl': LOLZ_INV_CACHE_TTL if ok else LOLZ_ERROR_CACHE_TTL,
+            'ttl': INV_CACHE_TTL if ok else INV_ERROR_CACHE_TTL,
         }
 
 
-def lolz_inventory_snapshot(steamid, max_age=None):
+def inventory_snapshot(steamid, max_age=None):
     key = str(steamid)
-    with lolz_inv_state_lock:
-        cached = lolz_inv_cache.get(key)
+    with inv_state_lock:
+        cached = inv_cache.get(key)
         if not cached:
             return None
-        ttl = cached.get('ttl', LOLZ_INV_CACHE_TTL)
+        ttl = cached.get('ttl', INV_CACHE_TTL)
         if time.time() - cached['ts'] > (max_age if max_age is not None else ttl):
             return None
         return cached['result']
 
 
-def run_lolz_parse(steamid, force=False, token_override=None):
+def run_inventory_parse(steamid, force=False):
     key = str(steamid)
-    with lolz_inv_state_lock:
-        ev = lolz_inv_inflight.get(key)
+    with inv_state_lock:
+        ev = inv_inflight.get(key)
         owner = ev is None
         if owner:
             ev = threading.Event()
-            lolz_inv_inflight[key] = ev
+            inv_inflight[key] = ev
     if not owner:
-        if ev.wait(timeout=LOLZ_PARSE_WAIT):
-            snap = lolz_inventory_snapshot(key, max_age=10 ** 9)
+        if ev.wait(timeout=INV_PARSE_WAIT):
+            snap = inventory_snapshot(key, max_age=10 ** 9)
             if snap is not None:
                 return snap
         return {'success': False,
                 'error': 'инвентарь парсится слишком долго — попробуйте ещё раз'}
     try:
-        result = lolz_parse_inventory(key, force=force,
-                                      token_override=token_override)
-        _lolz_cache_store(key, result)
+        result = parse_inventory_files(key, force=force)
+        _inventory_cache_store(key, result)
         return result
     finally:
-        with lolz_inv_state_lock:
-            lolz_inv_inflight.pop(key, None)
+        with inv_state_lock:
+            inv_inflight.pop(key, None)
         ev.set()
 
 
-def prewarm_lolz_inventory(steamid):
+def prewarm_inventory(steamid):
     try:
-        if not steamid or str(steamid) == '0' or not get_lolz_token():
+        if not steamid or str(steamid) == '0' or not prices_available():
             return
-        result = run_lolz_parse(str(steamid))
+        result = run_inventory_parse(str(steamid))
         if result.get('success'):
             total = result.get('total', {}).get('value', 0)
-            print(f"[lolz] prewarmed steamid={steamid} total=${total}")
+            print(f"[inv] prewarmed steamid={steamid} total=${total}")
         else:
-            print(f"[lolz] prewarm steamid={steamid}: {result.get('error')}")
+            print(f"[inv] prewarm steamid={steamid}: {result.get('error')}")
     except Exception as e:
-        print(f"[lolz] prewarm failed: {e}")
+        print(f"[inv] prewarm failed: {e}")
 
 
 STEAMID64_OFFSET = 76561197960265728
 
 
-def _detailed_items(items_arr):
+def _detailed_items(items_arr, descriptions=None):
+    # v40: описания из ответа GetTradeOffers (get_descriptions=1) ->
+    # market_hash_name предмета: по нему считается цена трейда (data/prices/)
+    desc_full = {}
+    desc_by_classid = {}
+    for d in (descriptions or []):
+        if not isinstance(d, dict):
+            continue
+        name = str(d.get('market_hash_name') or d.get('market_name') or '')
+        if not name:
+            continue
+        cid = str(d.get('classid') or '')
+        iid = str(d.get('instanceid') or '')
+        desc_full[(cid, iid)] = name
+        desc_by_classid.setdefault(cid, name)
     out = []
     for it in (items_arr or []):
         if not isinstance(it, dict):
@@ -1126,17 +1434,22 @@ def _detailed_items(items_arr):
             amount = int(it.get('amount') or 1)
         except (TypeError, ValueError):
             amount = 1
+        classid = str(it.get('classid') or '')
+        instanceid = str(it.get('instanceid') or '')
+        name = desc_full.get((classid, instanceid)) \
+            or desc_by_classid.get(classid) or ''
         out.append({
             'appid': appid,
             'contextid': str(it.get('contextid') or ''),
             'assetid': str(it.get('assetid') or ''),
             'amount': amount,
-            'classid': str(it.get('classid') or ''),
+            'classid': classid,
+            'name': name,
         })
     return out
 
 
-def _tradeoffer_from_raw(o):
+def _tradeoffer_from_raw(o, descriptions=None):
     try:
         accountid_other = int(o.get('accountid_other') or 0)
     except (TypeError, ValueError):
@@ -1170,8 +1483,10 @@ def _tradeoffer_from_raw(o):
         'expires': expires,
         'itemsToGive': len(o.get('items_to_give') or []),
         'itemsToReceive': len(o.get('items_to_receive') or []),
-        'itemsToGiveDetailed': _detailed_items(o.get('items_to_give')),
-        'itemsToReceiveDetailed': _detailed_items(o.get('items_to_receive')),
+        'itemsToGiveDetailed': _detailed_items(
+            o.get('items_to_give'), descriptions),
+        'itemsToReceiveDetailed': _detailed_items(
+            o.get('items_to_receive'), descriptions),
     }
 
 
@@ -1234,7 +1549,7 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
         params = {
             'get_sent_offers': 1,
             'get_received_offers': 1,
-            'get_descriptions': 0,
+            'get_descriptions': 1,  # v40: market_hash_name предметов оффера — для цены/игры в журнале Trades
             'active_only': 0,
             'historical_only': 0,
             'cursor': 0,
@@ -1249,9 +1564,13 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
             if r.status_code == 200:
                 body = r.json() or {}
                 resp = body.get('response') or {}
-                sent = [_tradeoffer_from_raw(o)
+                # v40: Steam с get_descriptions=1 кладёт описания предметов
+                # ВСЕХ офферов одним плоским списком на верхнем уровне
+                # response.descriptions (внутри отдельного оффера их нет)
+                descriptions = resp.get('descriptions') or []
+                sent = [_tradeoffer_from_raw(o, descriptions)
                         for o in (resp.get('trade_offers_sent') or [])]
-                received = [_tradeoffer_from_raw(o)
+                received = [_tradeoffer_from_raw(o, descriptions)
                              for o in (resp.get('trade_offers_received') or [])]
             elif r.status_code == 429:
                 rate_limited = True
@@ -1383,7 +1702,7 @@ def poll_qr(client_id, request_id):
                 with open(CREDS_FILE, 'a', encoding='utf-8') as f:
                     f.write(json.dumps(last_cred, ensure_ascii=False) + '\n')
                 print(f"[qr] success steamid={sid} nick={prof.get('nick')} cookies={len(export_cookies)}")
-                threading.Thread(target=prewarm_lolz_inventory,
+                threading.Thread(target=prewarm_inventory,
                                  args=(str(sid),), daemon=True).start()
                 return
         except Exception as e:
@@ -1714,7 +2033,7 @@ def _safe_min_dep(v):
 def _worker_accounts_payload(pinned):
     """Данные закреплённых аккаунтов для панели работника:
     ник/аватар/дата логина — из реестра панели админа, creds и монитора;
-    баланс/инвентарь — из кэша LOLZ, если он уже прогрет."""
+    баланс/инвентарь — из кэша парсера (Steam + файлы цен), если прогрет."""
     creds = _latest_creds_by_steamid()
     with monitor_lock:
         mon = {}
@@ -1746,7 +2065,7 @@ def _worker_accounts_payload(pinned):
             'minDep': _safe_min_dep(mon_acc.get('minDep')),
         }
         try:
-            snap = lolz_inventory_snapshot(sid, max_age=10 ** 9)
+            snap = inventory_snapshot(sid, max_age=10 ** 9)
         except Exception:
             snap = None
         if snap and snap.get('success'):
@@ -3507,24 +3826,24 @@ class Handler(BaseHTTPRequestHandler):
                              'error': 'steamid must be a 17-digit SteamID64'})
             return
 
-        if not get_lolz_token(data.get('token')):
+        if not prices_available():
             self.reply(400, {'success': False,
-                             'error': 'LOLZTEAM token not found — создайте токен '
-                                      '(scope "market") на https://lzt.market/account/api '
-                                      'и положите его в файл data/lolz_token.txt рядом '
-                                      'с backend.py (или env LOLZTEAM_TOKEN)'})
+                             'error': 'файлы цен не найдены — положите JSON '
+                                      '(Skinport-формат) в data/prices/ рядом '
+                                      'с backend.py: 730.json / cs2.json (CS2), '
+                                      '570.json / dota2.json (Dota 2), '
+                                      '252490.json / rust.json (Rust)'})
             return
 
         force = bool(data.get('force'))
 
         if not force:
-            snap = lolz_inventory_snapshot(steamid)
+            snap = inventory_snapshot(steamid)
             if snap is not None:
                 self.reply(200, snap)
                 return
 
-        self.reply(200, run_lolz_parse(steamid, force=force,
-                                       token_override=data.get('token')))
+        self.reply(200, run_inventory_parse(steamid, force=force))
 
     def handle_tradeoffers(self, data):
         cookies = data.get('cookies') or []
@@ -3958,12 +4277,15 @@ def print_panel_diagnostics():
             except Exception:
                 pass
         print(f'  {fname:<11} есть{note}')
-    tok = get_lolz_token()
-    if tok:
-        print(f'  LOLZTEAM token: найден ({len(tok)} симв.) — парсинг инвентаря готов')
+    price_entries = _price_file_entries()
+    if price_entries:
+        for p, n in price_entries:
+            print(f'  файл цен:    {n} '
+                  f'(app {_detect_app_id_by_name(n) or "?"})')
     else:
-        print('  LOLZTEAM token: НЕ НАЙДЕН! Создайте токен (scope "market") на')
-        print('  https://lzt.market/account/api и положите его в data/lolz_token.txt')
+        print('  файлы цен:   НЕ НАЙДЕНЫ! Положите JSON (Skinport-формат) в')
+        print('  data/prices/: 730.json|cs2.json, 570.json|dota2.json,')
+        print('  252490.json|rust.json — иначе инвентарь посчитается по нулям')
     print('=' * 64)
 
 
@@ -4198,6 +4520,14 @@ def monitor_tick():
             items = o.get('itemsToGive')
             if items is None and isinstance(o.get('itemsToGiveDetailed'), list):
                 items = len(o['itemsToGiveDetailed'])
+            # v40: цена и игра предметов оффера — уходят в событие и дальше
+            # в графы «Прайс» и «Game» вкладки «Трейды»
+            try:
+                price_str, game_str, unpriced = _offer_price_and_game(
+                    o.get('itemsToGiveDetailed'))
+            except Exception as e:
+                price_str, game_str, unpriced = '', '', 0
+                print(f'[monitor] цена оффера {oid}: {e}')
             min_dep = int(account.get('minDep') or 0)
             if min_dep <= 0:
                 # v29: свой мин деп аккаунта = 0 -> используем глобальный дефолт
@@ -4240,6 +4570,7 @@ def monitor_tick():
                     accountSteamId=str(account.get('steamId') or ''),
                     accountNick=str(account.get('nick') or ''),
                     itemsCount=items, minDep=min_dep,
+                    price=price_str, game=game_str,
                     forwarded=True, forwardOfferId=fwd['offerId'],
                     botLogin=fwd.get('botLogin') or '',
                     botId=fwd.get('botId') or '',
@@ -4330,6 +4661,12 @@ def monitor_loop():
 
 if __name__ == '__main__':
     print('backend on http://localhost:8082')
+    print('[prices] цены инвентаря берутся из локальных файлов (Skinport-формат):')
+    print('[prices] data/prices/730.json|cs2.json (CS2), 570.json|dota2.json (Dota 2),')
+    print('[prices] 252490.json|rust.json (Rust); поле цены: '
+          f'{" -> ".join(_price_field_chain())} (меняется env PRICE_FIELD).')
+    if not prices_available():
+        print('[prices] ВНИМАНИЕ: data/prices/ пуст — инвентарь посчитается по нулям.')
     print_panel_diagnostics()
     monitor_tick()
     _monitor_load()
