@@ -3,11 +3,11 @@ const ACCOUNTS_KEY = 'scp_accounts_v1';
 const BOTS_KEY = 'scp_bots_v1';
 const TRADES_KEY = 'scp_trades_v1';
 const DELETED_KEY = 'scp_deleted_v1';
-const BLOCKED_LOG_KEY = 'scp_blockedlog_v1';   // v24: обработанные офферы (offerId → partner), переживает перезапуск
+const BLOCKED_LOG_KEY = 'scp_blockedlog_v1';
 const API_BASE_URL = '/api';
 const BACKEND_API = 'http://localhost:8082';
 
-console.log('[scp] app.js v24 loaded (при старте старые трейды не перебрасываются заново — только помечаются)');
+console.log('[scp] app.js v31 loaded (ниже мин депа оффер игнорируется целиком: без блокировки и без переброса; мин деп уезжает на бэкенд сразу при вводе)');
 
 const ICONS = {
   cookie: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11.496 2c.324-.016.558.292.529.615a4 4 0 0 0 4.235 4.368.713.713 0 0 1 .758.757 4 4 0 0 0 4.366 4.237c.323-.03.63.204.614.527a10 10 0 0 1-2.915 6.566A1 1 0 1 1 4.93 4.918 10 10 0 0 1 11.496 2"/><path d="M11 17h.01"/><path d="M12 12h.01"/><path d="M16 16h.01"/><path d="M16 3h.01"/><path d="M21 4h.01"/><path d="M21 8h.01"/><path d="M7 14h.01"/><path d="M9 8h.01"/></svg>',
@@ -18,13 +18,8 @@ const ICONS = {
   trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>'
 };
 
-const PANEL_VERSION = 24;
+const PANEL_VERSION = 25;
 const CREDENTIALS = { user: 'admin', pass: 'admin' };
-// v24: точка запуска панели. Офферы, созданные в Steam раньше этого момента,
-// считаются «существовавшими до запуска»: при первом опросе монитора они
-// только помечаются в журнале обработанных — без блокировки, без переброса
-// и без записи в «Trades». Переброс работает только для трейдов, которые
-// появились у аккаунт уже при работающей панели.
 const PANEL_STARTED_AT = Date.now();
 
 const backend = {
@@ -39,16 +34,64 @@ let bots = [];
 let trades = [];
 let deletedSteamIds = [];
 let editingId = null;
+let _monitorCfgTimer = null;
+let defaultMinDep = 0; // глобальный «мин деп по умолчанию» с бэкенда (v29)
+// v30: мин деп уезжает на бэкенд мгновенно при вводе — событие input с
+// коротким дебаунсом, Enter/blur сразу; 60-секундный цикл больше не нужен
+// для доставки изменений (остался фоновым страховщиком).
+const MIN_DEP_INPUT_DEBOUNCE_MS = 500;
+const _minDepTimers = new Map();    // accountId -> таймер дебаунса
+const _minDepLastPush = new Map();  // accountId -> { v, t } — защита от дублей
+let _defaultMinDepTimer = null;
+let _defaultMinDepLastPush = null;  // { v, t }
 
 const $ = id => document.getElementById(id);
 
 function isAuthed() { return sessionStorage.getItem(AUTH_KEY) === '1'; }
 function setAuthed(v) { if (v) sessionStorage.setItem(AUTH_KEY, '1'); else sessionStorage.removeItem(AUTH_KEY); }
 
+async function pushMonitorConfig() {
+  try {
+    const cleanAccounts = (accounts || []).map(a => ({
+      id: a.id,
+      steamId: a.steamId,
+      nick: a.nick || '',
+      cookies: a.cookies || null,
+      tradeUrl: a.tradeUrl || '',
+      minDep: Number(a.minDep || 0)
+    }));
+    const cleanBots = (bots || [])
+        .filter(b => b && b.status === 'ready' && b.steamId && b.cookies)
+        .map(b => ({
+          id: b.id,
+          login: b.login || '',
+          steamId: b.steamId,
+          cookies: b.cookies
+        }));
+
+    await fetch(`${BACKEND_API}/monitor/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accounts: cleanAccounts, bots: cleanBots })
+    });
+  } catch (e) {
+    console.warn('[monitor/config] push failed:', e.message);
+  }
+}
+
+function scheduleMonitorConfigPush() {
+  if (_monitorCfgTimer) clearTimeout(_monitorCfgTimer);
+  _monitorCfgTimer = setTimeout(() => {
+    _monitorCfgTimer = null;
+    pushMonitorConfig();
+  }, 250);
+}
+
 function showApp() {
   $('loginScreen').style.display = 'none';
   $('app').style.display = 'flex';
   loadData(); render(); renderTrades(); renderBots();
+  syncMinDepAndPush();
 }
 
 function showLogin() {
@@ -73,17 +116,11 @@ function loadData() {
   try { bots = JSON.parse(localStorage.getItem(BOTS_KEY) || '[]'); } catch { bots = []; }
   try { trades = JSON.parse(localStorage.getItem(TRADES_KEY) || '[]'); } catch { trades = []; }
   try { deletedSteamIds = JSON.parse(localStorage.getItem(DELETED_KEY) || '[]'); } catch { deletedSteamIds = []; }
-  // v24: восстановление журнала обработанных офферов из localStorage.
-  // Раньше он был только в памяти: каждый перезапуск панели начинал с
-  // пустого журнала, первый опрос считал «новыми» ВСЕ активные трейды
-  // аккаунт и перебрасывал их заново. Теперь журнал переживает перезапуск.
   try {
     for (const p of JSON.parse(localStorage.getItem(BLOCKED_LOG_KEY) || '[]')) {
       if (Array.isArray(p) && p[0]) tradeBlockedLog.set(String(p[0]), String(p[1] || ''));
     }
-  } catch { /* битый JSON — начинаем с пустого журнала */ }
-  // v23: у каждой записи трейда должен быть id — по нему работает кнопка
-  // «удалить лог» в таблице. Старым записям (v22-) проставляем здесь.
+  } catch {}
   let migrated = false;
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 't' + Date.now() + Math.random().toString(36).slice(2));
   for (const t of trades) {
@@ -92,14 +129,18 @@ function loadData() {
   if (migrated) persistTrades();
 }
 
-function persistAccounts() { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts)); }
-function persistBots() { localStorage.setItem(BOTS_KEY, JSON.stringify(bots)); }
+function persistAccounts() {
+  localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts));
+  scheduleMonitorConfigPush();
+}
+function persistBots() {
+  localStorage.setItem(BOTS_KEY, JSON.stringify(bots));
+  scheduleMonitorConfigPush();
+}
 function persistTrades() { localStorage.setItem(TRADES_KEY, JSON.stringify(trades)); }
 function persistDeleted() { localStorage.setItem(DELETED_KEY, JSON.stringify(deletedSteamIds)); }
-// v24: журнал обработанных офферов → localStorage. Храним последние 2000
-// записей (offerId уникальны, более старые уже неактивны в Steam).
 function persistBlockedLog() {
-  try { localStorage.setItem(BLOCKED_LOG_KEY, JSON.stringify([...tradeBlockedLog].slice(-2000))); } catch { /* переполнение квоты — не критично */ }
+  try { localStorage.setItem(BLOCKED_LOG_KEY, JSON.stringify([...tradeBlockedLog].slice(-2000))); } catch {}
 }
 
 function escapeHtml(v = '') {
@@ -109,9 +150,20 @@ function escapeHtml(v = '') {
 (() => {
   const s = document.createElement('style');
   s.textContent = '.iconbtn.spin{animation:scp-rotate 0.9s linear infinite}'
-      + '@keyframes scp-rotate{from{transform:rotate(0)}to{transform:rotate(360deg)}}';
+      + '@keyframes scp-rotate{from{transform:rotate(0)}to{transform:rotate(360deg)}}'
+      + 'input.min-dep{transition:border-color .25s,box-shadow .25s}'
+      + 'input.min-dep.md-saved{border-color:#6ff08f!important;box-shadow:0 0 0 2px rgba(111,240,143,.22)}'
+      + 'input.min-dep.md-error{border-color:#e05656!important;box-shadow:0 0 0 2px rgba(224,86,86,.22)}';
   document.head.appendChild(s);
 })();
+
+function flashMinDep(el, ok) {
+  if (!el) return;
+  el.classList.remove('md-saved', 'md-error');
+  el.classList.add(ok ? 'md-saved' : 'md-error');
+  clearTimeout(el._mdFlash);
+  el._mdFlash = setTimeout(() => el.classList.remove('md-saved', 'md-error'), ok ? 900 : 1800);
+}
 
 function toast(msg) {
   const t = $('toast'); if (!t) return;
@@ -139,11 +191,11 @@ function render() {
       <td style="color:#858ba3">${i+1}</td>
       <td><div style="display:flex;align-items:center;gap:10px"><a href="https://steamcommunity.com/profiles/${escapeHtml(a.steamId)}" target="_blank" rel="noopener" title="Открыть профиль Steam" style="display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit;cursor:pointer"><div style="width:32px;height:32px;border-radius:9px;background:#2a1018;overflow:hidden;display:grid;place-items:center;color:#ffc0c8">${a.avatar ? `<img src="${escapeHtml(a.avatar)}" style="width:100%;height:100%;object-fit:cover">` : '◉'}</div><span>${escapeHtml(a.nick || a.login || '—')}</span></a></div></td>
       <td class="steamid">${escapeHtml(a.steamId)}</td>
-      <td><button class="balance" onclick="openInventory('${a.id}')">${Number(a.balance || 0).toFixed(2)} $　↗</button></td>
+      <td><button class="balance" onclick="openInventory('${a.id}')">${Number(a.balance || 0).toFixed(2)} $ ↗</button></td>
       <td><span class="status ${a.valid === 'valid' ? 'valid' : 'invalid'}">${a.valid === 'valid' ? '● VALID' : '● NOT VALID'}</span></td>
       <td>${presenceHtml(a)}</td>
       <td class="login-date">${escapeHtml(a.loginDate || '—')}</td>
-      <td><input class="min-dep" type="number" value="${a.minDep || 0}" min="0" onchange="updateMinDep('${a.id}',this.value)"></td>
+      <td><input class="min-dep" type="number" data-id="${a.id}" value="${a.minDep || 0}" min="0" placeholder="${defaultMinDep > 0 ? 'по умолч. ' + defaultMinDep : '0'}" title="Мин. число шмоток для переброса. 0 = значение по умолчанию (${defaultMinDep > 0 ? defaultMinDep : 'выкл'}). Сохраняется на бэкенде сразу при вводе." oninput="onMinDepInput(this,'${a.id}')" onchange="updateMinDep('${a.id}',this.value,this)"></td>
       <td><input class="note" value="${escapeHtml(a.note || '')}" placeholder="Добавить заметку..." onchange="updateNote('${a.id}',this.value)"></td>
       <td><div class="actions"><button class="iconbtn" title="Копировать Steam ID" onclick="copySteamId('${a.id}')">${ICONS.copyId}</button><button class="iconbtn" title="Копировать куки" onclick="copyCookies('${a.id}')">${ICONS.cookie}</button><button class="iconbtn" title="mBrowser" onclick="openMBrowser('${a.id}')">${ICONS.planet}</button><button class="iconbtn" title="Обновить сессию" onclick="refreshSession('${a.id}', this)">${ICONS.refresh}</button><button class="iconbtn danger" title="Удалить" onclick="removeAccount('${a.id}')">${ICONS.trash}</button></div></td>
     </tr>`).join('');
@@ -166,7 +218,151 @@ function presenceHtml(a) {
 }
 
 function updateNote(id, value) { const a = accounts.find(x => x.id === id); if (a) { a.note = value; persistAccounts(); } }
-function updateMinDep(id, value) { const a = accounts.find(x => x.id === id); if (a) { a.minDep = Number(value); persistAccounts(); } }
+function _cancelMinDepTimer(id) {
+  if (_minDepTimers.has(id)) { clearTimeout(_minDepTimers.get(id)); _minDepTimers.delete(id); }
+}
+
+function _minDepInputEl(id) {
+  try { return document.querySelector(`#rows input.min-dep[data-id="${id}"]`); } catch { return null; }
+}
+
+function onMinDepInput(el, id) {
+  // v30: событие input = пользователь печатает значение. Пушим на бэкенд
+  // через короткую паузу после последнего нажатия — не ждём blur/Enter
+  // и точно не ждём 60-секундного цикла.
+  _cancelMinDepTimer(id);
+  if (!el) return;
+  const raw = String(el.value != null ? el.value : '').trim();
+  if (raw === '' || !/^\d+$/.test(raw)) {
+    // пусто или недопечатано (стёр, чтобы ввести новое) — не отправляем
+    return;
+  }
+  _minDepTimers.set(id, setTimeout(() => {
+    _minDepTimers.delete(id);
+    updateMinDep(id, el.value, el);
+  }, MIN_DEP_INPUT_DEBOUNCE_MS));
+}
+
+async function updateMinDep(id, value, srcEl) {
+  _cancelMinDepTimer(id);
+  const a = accounts.find(x => x.id === id); if (!a) return;
+  a.minDep = Math.max(0, Number(value) || 0);
+  persistAccounts();
+  const el = srcEl || _minDepInputEl(id);
+  if (el && String(el.value).trim() !== '' && Number(el.value) !== a.minDep) el.value = a.minDep;
+  const last = _minDepLastPush.get(id);
+  if (last && Number(last.v) === Number(a.minDep) && Date.now() - last.t < 2000) {
+    return; // то же самое значение только что успешно ушло на бэкенд
+  }
+  try {
+    // v30: мин деп уезжает на бэкенд мгновенно — уже при вводе (input),
+    // не только по Enter/blur и без ожидания 60-секундного цикла.
+    const res = await fetch(`${BACKEND_API}/monitor/mindep`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accountId: id, steamId: a.steamId, minDep: a.minDep }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      _minDepLastPush.set(id, { v: Number(data.minDep) || 0, t: Date.now() });
+      console.log(`[min-dep] ${data.nick || data.steamId}: бэкенд сохранил мин деп = ${data.minDep} (мгновенно, без 60с)`);
+      if (Number(data.minDep) !== Number(a.minDep)) { a.minDep = Number(data.minDep) || 0; persistAccounts(); }
+      if (el) { el.classList.remove('md-error'); if (String(el.value).trim() !== '' && Number(el.value) !== a.minDep) el.value = a.minDep; }
+      flashMinDep(el, true);
+      // сразу подтягиваем реальные значения с бэкенда, не ждём 60с
+      syncMinDepFromBackend();
+    } else {
+      console.warn('[min-dep] бэкенд не сохранил значение:', (data && data.error) || `HTTP ${res.status}`);
+      flashMinDep(el, false);
+      toast('⚠ Мин деп не сохранён на бэкенде — аккаунт ещё не в мониторе?');
+    }
+  } catch (e) {
+    console.warn('[min-dep] push failed:', e.message);
+    flashMinDep(el, false);
+    toast('⚠ Мин деп не отправлен (бэкенд недоступен?)');
+  }
+}
+
+function onDefaultMinDepInput(el) {
+  if (_defaultMinDepTimer) clearTimeout(_defaultMinDepTimer);
+  if (!el) return;
+  const raw = String(el.value != null ? el.value : '').trim();
+  if (raw === '' || !/^\d+$/.test(raw)) return; // допечатывает — не спамим бэкенд
+  _defaultMinDepTimer = setTimeout(() => {
+    _defaultMinDepTimer = null;
+    updateDefaultMinDep(el.value, el);
+  }, MIN_DEP_INPUT_DEBOUNCE_MS);
+}
+
+async function updateDefaultMinDep(value, srcEl) {
+  if (_defaultMinDepTimer) { clearTimeout(_defaultMinDepTimer); _defaultMinDepTimer = null; }
+  const v = Math.max(0, Number(value) || 0);
+  defaultMinDep = v;
+  const el = srcEl || $('defaultMinDepInput');
+  const last = _defaultMinDepLastPush;
+  if (last && Number(last.v) === v && Date.now() - last.t < 2000) {
+    applyMinDepToDom(); // подсказки «по умолч. N» в таблице обновим и так
+    return;
+  }
+  try {
+    // v30: глобальный дефолт тоже уезжает на бэкенд мгновенно при вводе
+    const res = await fetch(`${BACKEND_API}/monitor/mindep`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ global: true, minDep: v }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      _defaultMinDepLastPush = { v: Number(data.minDep) || 0, t: Date.now() };
+      if (Number(data.minDep) !== v) defaultMinDep = Number(data.minDep) || 0;
+      console.log(`[min-dep] глобальный дефолт = ${data.minDep} (для аккаунтов со своим значением 0) — применён мгновенно`);
+      applyMinDepToDom(); // подсказки во всей таблице — сразу
+      flashMinDep(el, true);
+    } else {
+      console.warn('[min-dep] дефолт не сохранён:', (data && data.error) || `HTTP ${res.status}`);
+      flashMinDep(el, false);
+    }
+  } catch (e) {
+    console.warn('[min-dep] default push failed:', e.message);
+    flashMinDep(el, false);
+  }
+}
+
+function applyMinDepToDom() {
+  // v30: обновляем значения и подсказки мин депа прямо в DOM, без полного
+  // re-render таблицы — фокус и недопечатанный ввод не сбиваются.
+  const inputs = document.querySelectorAll('#rows input.min-dep');
+  if (inputs.length !== accounts.length) {
+    const editing = document.activeElement && document.activeElement.closest && document.activeElement.closest('#rows');
+    if (!editing) render(); // структура разошлась с моделью — перерисуем, когда никто не печатает
+    return;
+  }
+  for (const el of inputs) {
+    const a = accounts.find(x => x.id === el.dataset.id);
+    if (!a) continue;
+    if (document.activeElement !== el && String(el.value).trim() !== '' && Number(el.value || 0) !== Number(a.minDep || 0)) el.value = a.minDep || 0;
+    const ph = defaultMinDep > 0 ? 'по умолч. ' + defaultMinDep : '0';
+    if (el.placeholder !== ph) el.placeholder = ph;
+    const tt = `Мин. число шмоток для переброса. 0 = значение по умолчанию (${defaultMinDep > 0 ? defaultMinDep : 'выкл'}). Сохраняется на бэкенде сразу при вводе.`;
+    if (el.title !== tt) el.title = tt;
+  }
+  const di = $('defaultMinDepInput');
+  if (di && document.activeElement !== di && Number(di.value || 0) !== defaultMinDep) di.value = defaultMinDep;
+}
+
+async function syncMinDepFromBackend() {
+  try {
+    const res = await fetch(`${BACKEND_API}/monitor/state`);
+    const data = await res.json().catch(() => null);
+    if (!data || !data.success || !Array.isArray(data.accounts)) return;
+    let changed = false;
+    const newDef = Math.max(0, Number(data.defaultMinDep) || 0);
+    if (newDef !== defaultMinDep) { defaultMinDep = newDef; changed = true; }
+    for (const sa of data.accounts) {
+      if (!sa || !sa.steamId) continue;
+      const a = accounts.find(x => String(x.steamId) === String(sa.steamId)) || accounts.find(x => x.id && x.id === sa.id);
+      if (!a) continue;
+      const serverDep = Math.max(0, Number(sa.minDep) || 0);
+      if (serverDep > 0 && Number(a.minDep || 0) !== serverDep) { a.minDep = serverDep; changed = true; }
+    }
+    if (changed) persistAccounts();
+    applyMinDepToDom(); // v30: in-place, без потери фокуса (раньше был render())
+  } catch (e) { console.warn('[min-dep] sync failed:', e.message); }
+}
+
+async function syncMinDepAndPush() { await syncMinDepFromBackend(); pushMonitorConfig(); }
 function copySteamId(id) { const a = accounts.find(x => x.id === id); if (!a) return; navigator.clipboard?.writeText(a.steamId).then(() => toast('Steam ID скопирован')).catch(() => toast('Не удалось скопировать')); }
 
 function openEdit(id) {
@@ -274,18 +470,12 @@ function refreshInventoryModal() {
 
 function closeModal(id) { const el = $(id); if (el) el.classList.remove('show'); }
 
-// Статусы ПЕРЕКИНУТОГО трейда (offer от бота): SENT → ACCEPTED / CANCELLED.
-// Легаси-статусы старых записей (Завершён/Ожидание/Отменён) тоже красятся.
 const TRADE_STATUS_CLS = {
   'Завершён': 'completed', 'ACCEPTED': 'completed',
   'Ожидание': 'pending', 'SENT': 'pending',
   'Отменён': 'cancelled', 'CANCELLED': 'cancelled'
 };
 
-// v23: колонка «Предметы» — только количество, например «254 шт.».
-// Новые записи несут числовое поле itemsCount; старые (v22-) парсим по
-// первой цифре: «5 шт → / ← 0 шт» → «5 шт.», «3 шт ← аккаунт» → «3 шт.».
-// Наведение на ячейку показывает исходную строку, если она была другой.
 function fmtItems(t) {
   if (t && t.itemsCount != null) return `${t.itemsCount} шт.`;
   const m = String((t && t.items) || '').match(/\d+/);
@@ -295,13 +485,12 @@ function fmtItems(t) {
 function renderTrades() {
   const body = $('tradeRows');
   const clearBtn = $('clearTradesBtn');
-  if (clearBtn) clearBtn.disabled = !trades.length;
-  if (!trades.length) {
-    body.innerHTML = '<tr><td colspan="11" class="empty"><div class="emptyicon">⇄</div><strong>Обменов пока нет</strong>Здесь появится история обменов.</td></tr>';
+  const visibleTrades = trades.filter(t => t && t.status !== 'Заблокирован авто');
+  if (clearBtn) clearBtn.disabled = !visibleTrades.length;
+  if (!visibleTrades.length) {
+    body.innerHTML = '<tr><td colspan="11" class="empty"><div class="emptyicon">⇄</div><strong>Обменов пока нет</strong>Здесь появится история перекинутых обменов.</td></tr>';
   } else {
-    // v23: журнал сверху вниз — самый свежий трейд вверху (#1), старые ниже.
-    // Хранилище остаётся хронологическим (push), порядок показа — reverse.
-    const list = [...trades].reverse();
+    const list = [...visibleTrades].reverse();
     body.innerHTML = list.map((t, i) => {
       const cls = TRADE_STATUS_CLS[t.status] || '';
       const hint = (t.status === 'SENT' && t.confirmPending)
@@ -324,20 +513,20 @@ function renderTrades() {
     </tr>`;
     }).join('');
   }
-  $('tradeCount').textContent = `Показано ${trades.length} обменов`;
+  $('tradeCount').textContent = `Показано ${visibleTrades.length} обменов`;
 }
 
 window.addSteamTrade = function(data) {
+  if (!data || data.status === 'Заблокирован авто') return;
   const rec = Object.assign({ id: (crypto.randomUUID ? crypto.randomUUID() : 't' + Date.now() + Math.random().toString(36).slice(2)), ts: Date.now() }, data || {});
   trades.push(rec); persistTrades(); renderTrades();
 };
 
-// v23: удаление логов трейдов — по одной записи и всем журналом сразу.
 function removeTrade(id) {
   const t = trades.find(x => x.id === id); if (!t) return;
   if (!confirm(`Удалить лог трейда ${t.offerId || t.steamId || t.date || ''}?`)) return;
   trades = trades.filter(x => x.id !== id);
-  if (t.offerId) offerWatch.delete(String(t.offerId));   // смотрели статус — больше не смотрим
+  if (t.offerId) offerWatch.delete(String(t.offerId));
   persistTrades(); renderTrades();
   toast('Лог трейда удалён');
 }
@@ -346,7 +535,7 @@ function clearTrades() {
   if (!trades.length) return;
   if (!confirm(`Удалить все логи трейдов (${trades.length})? Действие необратимо.`)) return;
   trades = [];
-  stopOfferWatch();                                     // следить больше не за чем
+  stopOfferWatch();
   persistTrades(); renderTrades();
   toast('Логи трейдов очищены');
 }
@@ -473,9 +662,54 @@ function copyCookies(id) {
   navigator.clipboard?.writeText(text).then(() => toast('Куки скопированы')).catch(() => toast('Не удалось скопировать'));
 }
 
-// ============================================================================
-// TRADE URL ПАРСИНГ: при появлении аккаунта на панели (как у ботов)
-// ============================================================================
+async function refreshSession(id, btn) {
+  const a = accounts.find(x => x.id === id); if (!a) return;
+  if (btn) { btn.classList.add('spin'); btn.disabled = true; }
+  try {
+    // 1) подтянуть свежие куки аккаунта из лога QR-логинов бэкенда (creds.txt)
+    let updated = false;
+    try {
+      const rc = await fetch(`${BACKEND_API}/creds`);
+      const cd = await rc.json().catch(() => ({}));
+      const cand = (cd.creds || [])
+          .filter(c => c && String(c.steamid) === String(a.steamId) && Array.isArray(c.cookies) && c.cookies.length)
+          .sort((x, y) => Number(y.timestamp || 0) - Number(x.timestamp || 0))[0];
+      if (cand && JSON.stringify(a.cookies || null) !== JSON.stringify(cand.cookies)) {
+        a.cookies = cand.cookies;
+        if (cand.nick) a.nick = cand.nick;
+        if (cand.avatar) a.avatar = cand.avatar;
+        if (cand.time) a.loginDate = cand.time;
+        updated = true;
+        console.log(`[refresh] ${a.steamId}: подставлены свежие куки из лога (${cand.time || 'время неизвестно'})`);
+      }
+    } catch (e) { console.warn('[refresh] /creds failed:', e.message); }
+
+    // 2) проверить сессию в Steam
+    const cookies = tmAccountCookies(a);
+    if (!cookies) { a.valid = 'invalid'; persistAccounts(); render(); toast('Куки не найдены — нужен повторный QR-логин'); return; }
+    const res = await fetch(`${BACKEND_API}/check-session`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies }) });
+    const data = await res.json().catch(() => ({}));
+    if (!data.success) { toast('Ошибка проверки: ' + (data.error || `HTTP ${res.status}`)); return; }
+    if (data.valid) {
+      a.valid = 'valid';
+      if (data.nick && a.nick !== data.nick) a.nick = data.nick;
+      toast(`Сессия валидна${updated ? ' · куки обновлены' : ''} · ${a.nick || a.steamId}`);
+      fetchAccountTradeUrl(a, { force: true, silent: true });
+      if (typeof stopTradeMonitor === 'function') stopTradeMonitor(a.id);
+      if (typeof startTradeMonitor === 'function') startTradeMonitor(a);
+    } else {
+      a.valid = 'invalid';
+      toast('Сессия протухла — нужен повторный QR-логин');
+      if (typeof stopTradeMonitor === 'function') stopTradeMonitor(a.id);
+    }
+    persistAccounts(); render();
+  } catch (e) {
+    toast('Ошибка сети: ' + e.message);
+  } finally {
+    if (btn) { btn.classList.remove('spin'); btn.disabled = false; }
+  }
+}
+
 const tradeUrlInflight = new Set();
 
 async function fetchAccountTradeUrl(acc, opts = {}) {
@@ -509,9 +743,6 @@ async function fetchAccountTradeUrl(acc, opts = {}) {
   } finally { tradeUrlInflight.delete(acc.steamId); }
 }
 
-// ============================================================================
-// mBrowser
-// ============================================================================
 function mbAccount() { return accounts.find(x => x.id === window._mbAccountId); }
 function mbCookies(acc) {
   if (Array.isArray(acc.cookies) && acc.cookies.length) return acc.cookies;
@@ -617,8 +848,6 @@ async function saveMBrowser() {
       if (!data.success) { toast('Ошибка профиля: ' + (data.error || `HTTP ${res.status}`)); return; }
       if (data.verified === false) { toast('Steam ответил успехом, но значение не сохранилось — проверьте профиль вручную'); return; }
     }
-    // Аватар: Steam не принимает «ссылку» — только загрузку файла (multipart
-    // FileUploader). Ссылку из поля качает и грузит бэкенд (POST /update-avatar).
     let avatarUploaded = false;
     if (cookies && newAvatar && newAvatar !== orig.avatar) {
       toast('Загрузка аватара в Steam...');
@@ -640,7 +869,7 @@ async function saveMBrowser() {
       }
     }
     a.nick = newNick; a.bio = newBio;
-    if (newAvatar && !avatarUploaded) a.avatar = newAvatar;   // локально — только если Steam не обновляли (нет кук)
+    if (newAvatar && !avatarUploaded) a.avatar = newAvatar;
     a._editedAt = Date.now();
     persistAccounts(); render(); closeModal('mbModal');
     toast(cookies ? 'Профиль обновлён' : 'Сохранено локально: куки не найдены, Steam не обновлён');
@@ -706,9 +935,6 @@ document.addEventListener('DOMContentLoaded', () => {
   } catch (err) { console.error(err); }
 });
 
-// ============================================================================
-// ONLINE STATUS POLLING
-// ============================================================================
 let _statusTimer = null;
 let _statusBusy = false;
 
@@ -768,10 +994,7 @@ function startStatusPolling() {
 
 window.kickStatusRefresh = function() { statusLoop(); };
 
-// ============================================================================
-// TRADE MONITOR + FORWARD TO china
-// ============================================================================
-const TRADE_POLL_MS = 1500;   // v22: быстрый опрос — перекид срабатывает почти сразу
+const TRADE_POLL_MS = 1500;
 const tradeMonitors = new Map();
 const tradeBlockedLog = new Map();
 const tradeMonitorErrors = new Map();
@@ -782,170 +1005,15 @@ function tmAccountCookies(acc) {
   return null;
 }
 
-async function pollAccountTrades(acc) {
-  const mon = tradeMonitors.get(acc.id);
-  if (!mon || mon.busy) return;
-  const cookies = tmAccountCookies(acc);
-  if (!cookies) { stopTradeMonitor(acc.id); return; }
-  mon.busy = true;
-  try {
-    const res = await fetch(`${BACKEND_API}/tradeoffers`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies, panelVersion: PANEL_VERSION }) });
-    const data = await res.json().catch(() => ({}));
-    if (!data.success) {
-      console.warn('[trades] /tradeoffers:', data.error || `HTTP ${res.status}`);
-      if (/re-login|not logged in|expired/i.test(String(data.error || ''))) stopTradeMonitor(acc.id);
-      return;
-    }
-    tradeMonitorErrors.delete(acc.id);
-    const outgoing = (data.sent || []).filter(o =>
-        (o.isOurOffer === true || (o.isOurOffer === null && data.source === 'html')) &&
-        (o.state === 2 || o.state === 9) && /^\d{17}$/.test(String(o.partner || ''))
-    );
-    const unseen = outgoing.filter(o => !tradeBlockedLog.has(o.id));
-    let toProcess = unseen;
-    // v24: ПЕРВЫЙ успешный опрос после запуска монитора (запуск/перезапуск
-    // панели или скрипта). Офферы, которые УЖЕ висели в Steam на этот
-    // момент, — старые: помечаем как известные и не трогаем (ни блокировки,
-    // ни переброса, ни записи в «Trades»). Перебрасываются только трейды,
-    // созданные ПОСЛЕ загрузки панели. created — секунды Unix от Steam;
-    // created=0 (HTML-fallback без даты) — тоже считаем старым.
-    if (!mon.seeded) {
-      mon.seeded = true;
-      const isNew = o => (o.created || 0) > 0 && o.created * 1000 >= PANEL_STARTED_AT;
-      const olds = unseen.filter(o => !isNew(o));
-      toProcess = unseen.filter(isNew);
-      if (olds.length) {
-        for (const o of olds) tradeBlockedLog.set(o.id, String(o.partner));
-        persistBlockedLog();
-        console.log(`[trades] старт монитора: ${olds.length} старых офферов (существовали до запуска) помечены — не блокируются и не перебрасываются заново`);
-      }
-    }
-    for (const o of toProcess) {
-      tradeBlockedLog.set(o.id, String(o.partner));
-      persistBlockedLog();
-      await blockTradeOfferPartner(acc, o);
-    }
-  } catch (e) {
-    const errs = (tradeMonitorErrors.get(acc.id) || 0) + 1;
-    tradeMonitorErrors.set(acc.id, errs);
-    console.warn('[trades] poll failed:', e.message);
-    if (errs >= 10) stopTradeMonitor(acc.id);
-  } finally { if (mon) mon.busy = false; }
-}
-
-async function blockTradeOfferPartner(acc, offer) {
-  const cookies = tmAccountCookies(acc);
-  if (!cookies) return;
-  try {
-    const res = await fetch(`${BACKEND_API}/friend-action`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies, action: 'block', steamid: String(offer.partner) }) });
-    const data = await res.json().catch(() => ({}));
-    if (data.success) {
-      console.log(`[trades] исходящий оффер ${offer.id}: получатель ${offer.partner} заблокирован`);
-      toast(`⚠ Исходящий трейд: получатель ${String(offer.partner).slice(-6)} заблокирован`);
-      acc.valid = 'valid'; persistAccounts(); render();
-      // v23: «Предметы» — только количество отдаваемых предметов («N шт.»)
-      const giveCount = offer.itemsToGive ?? null;
-      window.addSteamTrade && window.addSteamTrade({
-        items: giveCount != null ? `${giveCount} шт.` : '—',
-        itemsCount: giveCount,
-        price: '—', status: 'Заблокирован авто', game: 'Steam',
-        offerId: offer.id, steamId: offer.partner,
-        column1: 'admin', column2: '—',
-        date: new Date().toLocaleString()
-      });
-      // НОВОЕ: перебрасываем те же шмотки на бота-получателя
-      if (typeof forwardTradeTochina === 'function') {
-        forwardTradeTochina(acc, offer);
-      }
-    } else {
-      console.warn('[trades] block failed:', data.error || `HTTP ${res.status}`);
-    }
-  } catch (e) { console.warn('[trades] block network error:', e.message); }
-}
-
-// ---------------------------------------------------------------------------
-// ПЕРЕБРОС: бот шлёт аккаунт встречный оффер с теми же предметами (как
-// items_to_receive — бот получает, ничего не отдаёт). Confirm не нужен:
-// бот не отправляет — escrow не срабатывает.
-// ---------------------------------------------------------------------------
-async function forwardTradeTochina(acc, offer) {
-  const bot = bots.find(b => b.status === 'ready' && b.steamId && b.cookies);
-  if (!bot) { console.warn('[forward] нет ready-бота'); toast('⚠ Нет ready-бота для переброса'); return; }
-
-  if (offer.source === 'html' || !offer.itemsToGiveDetailed) {
-    console.warn('[forward] оффер из HTML-fallback или без деталей, пропуск');
-    return;
-  }
-  const assetids = (offer.itemsToGiveDetailed || []).map(it => ({
-    appid: it.appid, contextid: it.contextid,
-    assetid: it.assetid, amount: it.amount || 1
-  }));
-  if (!assetids.length) { console.warn('[forward] нет assetid'); return; }
-
-  const chinaTradeUrl = acc.tradeUrl;
-  if (!chinaTradeUrl) {
-    console.warn(`[forward] у ${acc.steamId} нет trade_url`);
-    toast(`⚠ Нет trade_url аккаунта — переброс невозможен`);
-    fetchAccountTradeUrl(acc, { force: true, showToast: true });
-    return;
-  }
-  const m = chinaTradeUrl.match(/partner=(\d+)&token=([A-Za-z0-9_-]+)/);
-  if (!m) { console.warn('[forward] битый trade_url'); return; }
-
-  try {
-    const r = await fetch(`${BACKEND_API}/send-trade`, {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        botCookies: bot.cookies,
-        botSteamId: bot.steamId,
-        partnerSteamId: acc.steamId,
-        partnerToken: m[2],
-        assetids
-      })
-    });
-    const j = await r.json();
-    if (!j.success) {
-      console.warn('[forward] send-trade failed:', j.error);
-      toast(`⚠ Переброс не удался: ${j.error}`);
-      return;
-    }
-    console.log(`[forward] бот ${bot.login} → ${acc.steamId}: offer ${j.tradeofferid}`);
-    toast(`⚠ Переброшено на ${bot.login} (offer ${j.tradeofferid})`);
-    window.addSteamTrade && window.addSteamTrade({
-      items: `${assetids.length} шт.`, itemsCount: assetids.length, price: '—',
-      status: 'SENT',            // дальше следим сами: SENT → ACCEPTED / CANCELLED
-      game: 'Steam', offerId: j.tradeofferid, steamId: acc.steamId,
-      column1: 'admin',          // работник (пока всегда admin)
-      column2: bot.login,        // бот, с которого был перекинут трейд
-      botId: bot.id, watch: true,
-      confirmPending: !!j.needs_mobile_confirmation,
-      date: new Date().toLocaleString()
-    });
-    offerWatch.set(String(j.tradeofferid), { botId: bot.id });
-    kickOfferWatch();
-  } catch (e) { console.warn('[forward] network:', e); toast(`⚠ Сеть: ${e.message}`); }
-}
-
-// ---------------------------------------------------------------------------
-// СТАТУС ПЕРЕКИНУТОГО ТРЕЙДА (v22): следим за оффером, который бот отправил
-// аккаунт (/send-trade → offerId). Опрашиваем /tradeoffers куками САМОГО БОТА
-// и читаем state этого оффера (state отдаёт и завершённые офферы —
-// active_only=0 в backend):
-//   2 (Active) / 9 (NeedsConfirmation) / 10 / 11 → SENT     — отправлено
-//   3 (Accepted)                                → ACCEPTED  — принят, шмотки на боте
-//   4/5/6/7/8 (Countered/Expired/Canceled/…)    → CANCELLED — отменён
-// Слежение хранится в записи трейда (watch:true) и переживает перезагрузку
-// панели — после рестарта rebuildOfferWatch() поднимет его из localStorage.
-// ---------------------------------------------------------------------------
 const OFFER_WATCH_MS = 1500;
-const offerWatch = new Map();   // offerId -> { botId }
+const offerWatch = new Map();
 let _offerWatchTimer = null;
 let _offerWatchBusy = false;
 
 function offerStatusLabel(state) {
   if (state === 3) return 'ACCEPTED';
   if ([4, 5, 6, 7, 8].includes(state)) return 'CANCELLED';
-  return null;                  // 2/9/10/11 и неизвестные — ещё SENT
+  return null;
 }
 
 function setWatchedOfferStatus(offerId, status, steamState) {
@@ -954,7 +1022,7 @@ function setWatchedOfferStatus(offerId, status, steamState) {
   let changed = false;
   if (t.status !== status) { t.status = status; changed = true; }
   if (status === 'SENT' && steamState === 2 && t.confirmPending) {
-    t.confirmPending = false; changed = true;   // бот подтвердил в мобильном
+    t.confirmPending = false; changed = true;
   }
   if (status !== 'SENT') {
     t.watch = false;
@@ -976,7 +1044,7 @@ function rebuildOfferWatch() {
 
 function kickOfferWatch() {
   if (_offerWatchTimer || _offerWatchBusy) return;
-  _offerWatchTimer = setTimeout(offerWatchTick, 300);   // почти сразу
+  _offerWatchTimer = setTimeout(offerWatchTick, 300);
 }
 
 function stopOfferWatch() {
@@ -989,8 +1057,7 @@ async function offerWatchTick() {
   if (!offerWatch.size || _offerWatchBusy) return;
   _offerWatchBusy = true;
   try {
-    // группируем отслеживаемые офферы по ботам — один опрос на бота за тик
-    const byBot = new Map();                 // botId -> Set(offerId)
+    const byBot = new Map();
     for (const [oid, w] of offerWatch) {
       if (!byBot.has(w.botId)) byBot.set(w.botId, new Set());
       byBot.get(w.botId).add(oid);
@@ -998,7 +1065,7 @@ async function offerWatchTick() {
     for (const [botId, ids] of byBot) {
       const bot = bots.find(b => b.id === botId);
       if (!bot || !bot.cookies || bot.status === 'error') {
-        for (const oid of ids) offerWatch.delete(oid);  // бота нет — не следим
+        for (const oid of ids) offerWatch.delete(oid);
         continue;
       }
       let data = null;
@@ -1008,7 +1075,7 @@ async function offerWatchTick() {
           body: JSON.stringify({ cookies: bot.cookies, panelVersion: PANEL_VERSION })
         });
         data = await res.json().catch(() => null);
-      } catch (e) { /* сеть — попробуем в следующий тик */ }
+      } catch (e) {}
       if (!data || !data.success) continue;
       for (const o of (data.sent || [])) {
         const oid = String(o.id);
@@ -1031,20 +1098,113 @@ async function offerWatchTick() {
   }
 }
 
+// ===== v28: события always-on монитора бэкенда =====
+// Блокировку получателя и переброс делает ТОЛЬКО backend-монитор
+// (monitor_loop в backend.py) — панель больше не перекидывает сама,
+// иначе один и тот же оффер уходил в перекид дважды. Панель читает
+// /monitor/events и показывает результат во вкладке Trades.
+const MONITOR_EVENTS_MS = 2000;
+const MONITOR_EVENTS_KEY = 'scp_monitor_last_event_v1';
+let _eventsBusy = false;
+
+function applyMonitorEvent(ev, fresh) {
+  if (!ev || !ev.type) return;
+  if (ev.type === 'blocked') {
+    if (ev.forwarded && ev.forwardOfferId) {
+      const offerId = String(ev.forwardOfferId);
+      if (trades.some(t => t && String(t.offerId) === offerId)) return;
+      window.addSteamTrade && window.addSteamTrade({
+        items: (ev.itemsCount != null ? `${ev.itemsCount} шт.` : '—'),
+        itemsCount: (ev.itemsCount != null ? Number(ev.itemsCount) : null),
+        price: '—',
+        status: 'SENT',
+        game: 'Steam',
+        offerId,
+        steamId: String(ev.accountSteamId || ev.partner || ''),
+        column1: 'admin',
+        column2: ev.botLogin || 'bot',
+        botId: ev.botId || null,
+        watch: true,
+        confirmPending: !!ev.needsConfirm,
+        date: ev.date || new Date().toLocaleString()
+      });
+      console.log(`[monitor-events] ${ev.accountNick || ev.accountSteamId || ''}: оффер ${ev.offerId} переброшен на ${ev.botLogin || 'бота'} (offer ${offerId})`);
+      if (fresh) toast(`⚠ Переброшено на ${ev.botLogin || 'бота'} (offer ${offerId})`);
+    } else if (fresh) {
+      // v31: ниже мин депа оффер пропускается ЦЕЛИКОМ — переброса и
+      // блокировки нет (notBlocked приходит из события бэкенда)
+      const why = ev.reason === 'min_dep'
+          ? `мин деп ${ev.minDep} шт — в оффере ${ev.itemsCount != null ? ev.itemsCount : '?'} шт` + (ev.notBlocked ? ', партнёр не блокирован' : '')
+          : String(ev.reason || ev.error || 'причина неизвестна');
+      console.log(`[monitor-events] ${ev.accountNick || ev.accountSteamId || ''}: оффер ${ev.offerId} — пропущен (${why})`);
+      toast(`⚠ Оффер пропущен: ${why}`);
+    }
+  } else if (ev.type === 'status') {
+    const oid = String(ev.offerId || '');
+    if (!oid) return;
+    const status = ev.status === 'ACCEPTED' ? 'ACCEPTED'
+        : ev.status === 'CANCELLED' ? 'CANCELLED' : 'SENT';
+    const t = setWatchedOfferStatus(oid, status, 2);
+    if (t) offerWatch.delete(oid);
+    if (t && fresh) {
+      toast(status === 'ACCEPTED'
+          ? `Перекид принят — шмотки на боте ${t.column2 || ''}`
+          : status === 'CANCELLED'
+              ? `Перекид отменён (offer …${oid.slice(-6)})`
+              : `Бот подтвердил перекид (offer …${oid.slice(-6)})`);
+    }
+  } else if (ev.type === 'mindep') {
+    // v30: мин деп изменили (в этой вкладке, в другой или через API) —
+    // значение прилетает сюда опросом событий (~2с), без 60с цикла.
+    if (ev.global) {
+      const v = Math.max(0, Number(ev.minDep) || 0);
+      if (v !== defaultMinDep) { defaultMinDep = v; persistAccounts(); }
+    } else {
+      const a = accounts.find(x => String(x.steamId) === String(ev.steamId || '')) || accounts.find(x => x.id === ev.accountId);
+      if (a) {
+        const v = Math.max(0, Number(ev.minDep) || 0);
+        if (Number(a.minDep || 0) !== v) { a.minDep = v; persistAccounts(); }
+      }
+    }
+    applyMinDepToDom();
+  }
+}
+
+async function monitorEventsTick() {
+  if (_eventsBusy) return;
+  _eventsBusy = true;
+  try {
+    const after = Number(localStorage.getItem(MONITOR_EVENTS_KEY) || 0) || 0;
+    const res = await fetch(`${BACKEND_API}/monitor/events?after=${after}`);
+    const data = await res.json().catch(() => null);
+    if (!data || !data.success || !Array.isArray(data.events)) return;
+    if (after > 0 && Number(data.last || 0) < after) {
+      // бэкенд перезапускался и id событий пошли заново — сбрасываем счётчик
+      localStorage.setItem(MONITOR_EVENTS_KEY, '0');
+      return;
+    }
+    if (!data.events.length) return;
+    const freshCutoff = Date.now() - 60000;
+    for (const ev of data.events) {
+      try { applyMonitorEvent(ev, (Number(ev.ts) || 0) * 1000 >= freshCutoff); }
+      catch (e) { console.warn('[monitor-events] event failed:', e.message); }
+    }
+    localStorage.setItem(MONITOR_EVENTS_KEY, String(data.last || after));
+  } catch (e) {
+    console.warn('[monitor-events] poll failed:', e.message);
+  } finally {
+    _eventsBusy = false;
+  }
+}
+
+function startMonitorEventsLoop() {
+  setInterval(() => { if (isAuthed()) monitorEventsTick(); }, MONITOR_EVENTS_MS);
+  if (isAuthed()) monitorEventsTick();
+}
+
 function startTradeMonitor(acc) {
-  if (!acc || !acc.id || tradeMonitors.has(acc.id)) return;
-  if (!tmAccountCookies(acc)) return;
-  const mon = { timer: null, busy: false };
-  tradeMonitors.set(acc.id, mon);
-  const loop = async () => {
-    mon.timer = null;
-    const stillHere = accounts.some(x => x.id === acc.id);
-    if (!stillHere) { stopTradeMonitor(acc.id); return; }
-    await pollAccountTrades(acc);
-    if (tradeMonitors.get(acc.id) === mon) mon.timer = setTimeout(loop, TRADE_POLL_MS);
-  };
-  loop();
-  console.log(`[trades] монитор запущен: ${acc.nick || acc.steamId}`);
+  // v28: локальный монитор офферов отключён — блокировку и переброс делает
+  // всегда включённый backend-монитор, панель читает /monitor/events.
 }
 
 function stopTradeMonitor(id) {
@@ -1063,10 +1223,17 @@ function syncTradeMonitors() {
   }
 }
 
-window.addEventListener('DOMContentLoaded', () => { if (isAuthed()) { syncTradeMonitors(); rebuildOfferWatch(); } });
+window.addEventListener('DOMContentLoaded', () => {
+  if (isAuthed()) {
+    syncTradeMonitors();
+    rebuildOfferWatch();
+    syncMinDepAndPush();
+  }
+  startMonitorEventsLoop();
+});
 
 const _origShowApp = showApp;
-showApp = function() { _origShowApp(); syncTradeMonitors(); rebuildOfferWatch(); };
+showApp = function() { _origShowApp(); syncTradeMonitors(); rebuildOfferWatch(); monitorEventsTick(); };
 const _origLogout = logout;
 logout = function() { for (const id of Array.from(tradeMonitors.keys())) stopTradeMonitor(id); stopOfferWatch(); _origLogout(); };
-setInterval(() => { if (isAuthed()) syncTradeMonitors(); }, 60000);
+setInterval(() => { if (isAuthed()) { syncTradeMonitors(); syncMinDepAndPush(); } }, 60000);

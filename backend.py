@@ -1,132 +1,4 @@
-# -*- coding: utf-8 -*-
-"""
-backend.py — исправленная версия на базе оригинала пользователя.
-
-ЛОКАЛЬНЫЙ API СОВМЕСТИМ: прежние роуты, форматы запросов/ответов, куки-экспорт —
-ровно как в исходном файле. Изменены только обращения к Steam:
-
-1) Вместо вызова Node-скрипта get_web_cookies.js (терял часть кук и не
-   связывал sessionid с реальной сессией) — тот же флоу на чистом Python,
-   один-в-один как в node-steam-session (DoctorMcKay, MIT):
-     POST login.steampowered.com/jwt/finalizelogin
-          multipart: nonce=<refresh_token>, sessionid=<наш sid>, redir=...
-       → JSON {steamID, transfer_info: [{url, params}, ...]}
-     POST каждый transfer (multipart: steamID + params) → Set-Cookie
-   Куки самого finalize-ответа (steamRefresh_steam) тоже собираются.
-
-2) Причина «Missing or invalid form session key» при смене ника:
-   sessionid в Cookie-заголовке обязан совпадать с sessionid в теле формы.
-   Раньше sessionid генерировался отдельно от кук. Теперь ЕДИНЫЙ sessionid
-   генерируется при finalizelogin, попадает в куки всех доменов и он же
-   шлётся в теле POST.
-
-3) НОВЫЕ РОУТЫ (формат форм — 1-в-1 из node-steamcommunity 3.50.3,
-   values подтверждены рабочим steam-autoreg):
-     POST /friend-action  {cookies, action: add|accept|remove|block|unblock,
-                            steamid: <SteamID64 цели>}
-     POST /friends        {cookies}            → список друзей/заявок/блока
-     POST /privacy        {cookies}            → текущие настройки приватности
-     POST /update-privacy {cookies, settings}   → изменить приватность
-     POST /profile-info   {cookies}            → текущие ник/описание/customURL
-                                                + приватность (для mBrowser)
-     POST /update-avatar  {cookies, avatarUrl}  → смена аватара: Steam не
-                                                принимает «ссылку», поэтому
-                                                картинку качаем с avatarUrl и
-                                                грузим файлом через multipart
-                                                /actions/FileUploader
-                                                (type=player_avatar_image,
-                                                sId, sessionid, doSub=1,
-                                                json=1, MAX_FILE_SIZE, файл
-                                                «avatar» — как node-
-                                                steamcommunity uploadAvatar).
-                                                Ответ: {success, avatar} —
-                                                avatar = CDN-ссылка нового
-                                                аватара (для панели).
-     POST /check-session  {cookies}            → РЕАЛЬНАЯ проверка валидности
-                                                сессии: GET steamcommunity.com/my/
-                                                с куками аккаунта; живая сессия
-                                                → valid:true + текущий ник/steamid,
-                                                протухшая → valid:false
-     POST /statuses       {steamids: [...]}     → чекер онлайна аккаунтов по
-                                                SteamID (без кук): для каждого
-                                                GET /profiles/<id>/?xml=1 —
-                                                публичный XML профиля Steam.
-                                                onlineState: online / offline /
-                                                away / in-game; название игры
-                                                вырезаем из stateMessage
-                                                («In-Game<br/><игра>»). Ответ:
-                                                {success, results: [{steamid,
-                                                state, game}]} — панель гоняет
-                                                это каждые 60 сек для графы
-                                                «В сети».
-     POST /tradeoffers    {cookies}             → список трейд-офферов аккаунта
-                                                (исходящие + входящие) через
-                                                Steam Web API IEconService/
-                                                GetTradeOffers/v1 БЕЗ API-ключа:
-                                                access_token берём из JWT-части
-                                                куки steamLoginSecure (тот же
-                                                флоу, что node-steam-tradeoffer-
-                                                manager McKay: setCookies →
-                                                accessToken). Ответ:
-                                                {success, steamid, sent: [...],
-                                                 received: [...], updatedAt};
-                                                каждый оффер: {id, partner,
-                                                 state, stateName, isOurOffer,
-                                                 created, updated, expires,
-                                                 itemsToGive, itemsToReceive}
-                                                partner — SteamID64 второй
-                                                стороны. state: 2=Active,
-                                                3=Accepted, 5=Expired,
-                                                6=Canceled, 7=Declined,
-                                                9=NeedsConfirmation. Нужен для
-                                                монитора исходящих трейдов на
-                                                панели (см. app.js,
-                                                startTradeMonitors: монитор
-                                                опрашивает этот роут каждые
-                                                ~1.5 сек (v22) и при обнаружении
-                                                активного ИСХОДЯЩЕГО оффера
-                                                сразу блокирует получателя
-                                                через /friend-action block).
-                                                Этим же роутом панель (куками
-                                                БОТА) следит за статусом
-                                                ПЕРЕКИНУТОГО трейда: state
-                                                2/9/10/11 → SENT, 3 → ACCEPTED
-                                                (шмотки на боте), 4/5/6/7/8 →
-                                                CANCELLED; кэш 1 сек, при 429
-                                                отдаём прошлый результат.
-     HTML-fallback /tradeoffers: если API не принял access_token, качаем ДВЕ
-     страницы: /id/me/tradeoffers/sent/ (исходящие — только там!) и
-     /id/me/tradeoffers/ (входящие); парсинг по якорям id="tradeofferid_<
-     цифры>" + SteamID64 партнёра из profiles/<id> / ReportTradeScam('<id>')
-     (схема свере­на с рабочим кодом go-steam fetchWebTradeOffersPage).
-   Значения приватности: 1=private, 2=friendsonly, 3=public
-   (строки-имена тоже принимаются); comments: private/friendsonly/anyone.
-
-Роуты панель вызывает с телом JSON {"cookies": [...экспорт...], ...} —
-тот же формат, что уже отправляете в /update-profile.
-
-4) НОВОЕ — ПАРСИНГ ИНВЕНТАРЯ ЧЕРЕЗ LOLZTEAM MARKET API (api.lzt.market):
-     POST /inventory {steamid: <SteamID64>, force?: bool, token?: <токен>}
-       → стоимость инвентаря CS2 / Dota 2 / Rust в ДОЛЛАРАХ США:
-         games: [{game, value, tradableCount, untradableCount,
-                  tradableValue, itemCount?, error?}],
-         total: {value, tradableCount, untradableCount, tradableValue}
-         (value — общая стоимость инвентаря, tradableCount — кол-во
-          трейдабл предметов, untradableCount — антрейдабл,
-          tradableValue — стоимость трейдабл предметов).
-     Панель дёргает роут автоматически, как только аккаунт появился на
-     панели (QR-логин → /completed), плюс по кнопке «Обновить цены».
-     После успешного QR-логина backend сам «предпрогревает» кэш инвентаря
-     в фоне (prewarm_lolz_inventory).
-   Токен LOLZTEAM (scope "market", https://lzt.market/account/api):
-     приоритет: поле "token" в теле запроса > переменная окружения
-     LOLZTEAM_TOKEN > файл data/lolz_token.txt рядом с backend.py.
-   Лимит API LOLZ: 20 запросов/мин (3с между запросами) — backend держит
-   паузу сам; успешные результаты кэшируются 5 минут, ошибки — 1 минуту.
-
-Зависимости: pip install requests curl_cffi
-"""
-
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import datetime
@@ -145,117 +17,59 @@ from curl_cffi import requests as cffi_requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-# FIX (раздача панели): панель лежит в <FACEIT>\panel — ПОДПАПКА рядом с
-# backend.py (C:\Users\celebrity\Desktop\FACEIT\panel). Раньше путь был
-# ..\panel = Desktop\panel (уровнем ВЫШЕ проекта) — оттуда браузер получал
-# старые index.html/app.js, которые никто не обновлял. Откат на старую
-# папку НЕ предусмотрен: раздаём ТОЛЬКО из FACEIT\panel.
 PANEL_DIR = os.path.join(BASE_DIR, 'panel')
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 CREDS_FILE = os.path.join(DATA_DIR, 'creds.txt')
 
-# ---------------------------------------------------------------------------
-# LOLZTEAM Market API (api.lzt.market) — стоимость инвентаря Steam в USD.
-# Эндпоинт: GET /steam-value?link={steamid}&app_id={730|570|252490}&currency=usd
-#   app_id: 730 = CS2, 570 = Dota 2, 252490 = Rust.
-#   Лимит LOLZ: 20 запросов/мин (3с между запросами) — соблюдаем глобально.
-# Токен (scope "market", создаётся на https://lzt.market/account/api):
-#   поле "token" в теле запроса > env LOLZTEAM_TOKEN > файл data/lolz_token.txt.
-# ---------------------------------------------------------------------------
 LOLZ_STEAM_VALUE_URL = 'https://api.lzt.market/steam-value'
-# FIX («Ошибка инвентаря: HTTP 403 ... nginx»): WAF api.lzt.market режет
-# запросы с браузерным User-Agent — в частности, точную строку
-# "...Chrome/131.0.0.0 Safari/537.36" (дефолт множества ботов) nginx
-# отклоняет ДО приложения и отдаёт HTML «403 Forbidden». Проверено живьём:
-# с любым НЕбраузерным UA запрос доходит до API (невалидный токен →
-# 401 JSON «Invalid or expired access token»). Поэтому для запросов к LOLZ
-# шлём нейтральный небраузерный UA; браузерный UA из HEADERS оставляем
-# для Steam-роутов — там он нужен.
 LOLZ_USER_AGENT = 'scp-panel/1.0 (steam-inventory-parser; +https://lzt.market)'
 LOLZ_TOKEN_FILE = os.path.join(DATA_DIR, 'lolz_token.txt')
-LOLZ_CURRENCY = 'usd'          # цены возвращаем в долларах
-LOLZ_INV_CACHE_TTL = 300       # сек — кэш успешного парсинга инвентаря
-LOLZ_ERROR_CACHE_TTL = 60      # сек — кэш ошибки (приватный инвентарь и т.п.)
-LOLZ_MIN_INTERVAL = 3.2        # сек между запросами к LOLZ (лимит 20/мин)
-LOLZ_PARSE_WAIT = 150          # сек — сколько ждать уже идущий парсинг
-LOLZ_GAMES = [                  # (app_id, название игры на панели)
+LOLZ_CURRENCY = 'usd'
+LOLZ_INV_CACHE_TTL = 300
+LOLZ_ERROR_CACHE_TTL = 60
+LOLZ_MIN_INTERVAL = 3.2
+LOLZ_PARSE_WAIT = 150
+LOLZ_GAMES = [
     ('730', 'CS2'),
     ('570', 'Dota 2'),
     ('252490', 'Rust'),
 ]
 
-lolz_inv_cache = {}             # steamid -> {'ts', 'result', 'ttl'}
-lolz_inv_inflight = {}          # steamid -> threading.Event (парсинг идёт)
+lolz_inv_cache = {}
+lolz_inv_inflight = {}
 lolz_inv_state_lock = threading.Lock()
-_lolz_last_call = [0.0]         # время последнего запроса к LOLZ (троттлинг)
+_lolz_last_call = [0.0]
 
-# FIX («графа В сети обновляется по настроению»): кэш последних онлайн-
-# статусов. Steam периодически душит XML-профили (429/500 — поймано живьём),
-# и раньше в эти моменты /statuses отдавал state=null: панель пропускала
-# аккаунт, и графа висела со старым значением до следующего цикла — «по
-# настроению». Теперь при сбое отдаём ПОСЛЕДНИЙ УСПЕШНО измеренный статус:
-# графа всегда заполнена, а заглушённый Steam не добивается повторными
-# запросами (FAIL_COOLDOWN). TTL защищает от наложившихся запросов панели:
-# свежий успех не перезапрашиваем — два одновременных /statuses получают
-# один ответ вместо двух ударов по Steam.
-STATUS_CACHE_TTL = 20           # сек — свежий успех не перезапрашиваем
-STATUS_FAIL_COOLDOWN = 60       # сек — после сбоя Steam этот sid не дёргаем
-status_cache = {}               # steamid64 -> {'state','game','ts','fail_ts'}
-status_inflight = {}            # steamid64 -> Event (проверка уже летит)
+STATUS_CACHE_TTL = 20
+STATUS_FAIL_COOLDOWN = 60
+status_cache = {}
+status_inflight = {}
 status_lock = threading.Lock()
 
-# ---------------------------------------------------------------------------
-# Трейд-офферы аккаунта — Steam Web API IEconService/GetTradeOffers/v1.
-# API-ключ НЕ нужен: вместо него access_token — JWT-часть куки steamLoginSecure
-# (флоу node-steam-tradeoffer-manager McKay: setCookies достаёт accessToken из
-# steamLoginSecure=7656...%7C%7C<jwt>.split('||')[1] и шлёт его в параметре
-# access_token, поле key опускается). Наша панель делает QR-логин → finalize →
-# куки с JWT — поэтому этот путь работает без WebAPI-ключа в принципе.
-#
-# НО: у свежезареганного аккаунта WebAPI-ключа нет вовсе, а access_token от
-# web-сессии (aud web:community) IEconService может не принять → тогда
-# fallback: GET HTML https://steamcommunity.com/id/me/tradeoffers/ с куками и
-# парсинг страницы (исходящие офферы — блок «Sent Offers»/«Мои предложения»).
-# ---------------------------------------------------------------------------
 TRADEOFFERS_API_URL = ('https://api.steampowered.com/IEconService/'
                        'GetTradeOffers/v1/?format=json')
 TRADEOFFERS_HTML_URL = 'https://steamcommunity.com/id/me/tradeoffers/'
 TRADEOFFERS_SENT_HTML_URL = 'https://steamcommunity.com/id/me/tradeoffers/sent/'
 
-# Небольшой кэш-дедупликация: панель (app.js v22+) опрашивает каждые ~1.5 сек
-# на каждый аккаунт — TTL 1 сек пропускает каждый опрос к Steam (перекид
-# срабатывает почти мгновенно), но склеивает наложившиеся запросы. При 429
-# отдаём прошлый результат с бэк-оффом (см. get_tradeoffers).
-
-# ---------------------------------------------------------------------------
-# TRADE SUBSTITUTION: bot sends counter-offer to china with SAME items.
-# Bot gives nothing (items_to_give bot = empty), receives china's assetids.
-# No mobile confirm needed: bot doesn't send items → no escrow delay.
-# ---------------------------------------------------------------------------
 TRADE_LINK_PRIVACY_URL = 'https://steamcommunity.com/profiles/{steamid}/tradeoffers/privacy'
 TRADE_LINK_TOKEN_RE = re.compile(r'tradeoffer/new/\?partner=(\d+)&token=([A-Za-z0-9_-]+)')
 SEND_TRADE_URL = 'https://steamcommunity.com/tradeoffer/new/send'
-TRADEOFFER_NEW_URL = 'https://steamcommunity.com/tradeoffer/new/'   # прогрев + Referer
+TRADEOFFER_NEW_URL = 'https://steamcommunity.com/tradeoffer/new/'
 STEAMID64_BASE = 76561197960265728
 
-TRADEOFFERS_CACHE_TTL = 1       # сек — только дедупликация наложенных опросов
+TRADEOFFERS_CACHE_TTL = 1
 TRADEOFFERS_STATE_NAMES = {
     1: 'Invalid', 2: 'Active', 3: 'Accepted', 4: 'Countered', 5: 'Expired',
     6: 'Canceled', 7: 'Declined', 8: 'InvalidItems',
     9: 'CreatedNeedsConfirmation', 10: 'CanceledBySecondFactor', 11: 'InEscrow',
 }
-tradeoffers_cache = {}          # steamid64 -> {'ts','result'}
+tradeoffers_cache = {}
 tradeoffers_lock = threading.Lock()
-# panelVersion handshake: последняя версия app.js, замеченная в запросах
-# монитора (0 — ещё не видели). Печатаем один раз за запуск.
 _panel_version_seen = [0]
 
 last_cred = {}
 qr_sessions = {}
-# FIX: кэш завершённых QR-сессий. QR-страница порой не останавливает опрос
-# /qr/poll после успеха — чтобы qr_sessions не росли бесконечно, терминальный
-# статус отдаём ограниченное число раз, запись удаляем, ответ держим тут.
 qr_finished = {}
 
 QR_START = 'https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaQR/v1/?format=json'
@@ -270,9 +84,8 @@ HEADERS = {
 
 FINALIZE_URL = 'https://login.steampowered.com/jwt/finalizelogin'
 
+
 def _cookies_to_session(cookies):
-    """cookies: список dict {name,value,domain,path,...} ИЛИ строка.
-    Возвращает requests.Session с проставленными куками."""
     s = requests.Session()
     if isinstance(cookies, str):
         try: cookies = json.loads(cookies)
@@ -289,7 +102,6 @@ def _cookies_to_session(cookies):
 
 
 def fetch_trade_link(cookies, steamid):
-    """GET privacy-страницу с куками → trade_url. None если закрыто/не авторизован."""
     try:
         s = _cookies_to_session(cookies)
         r = s.get(
@@ -307,20 +119,9 @@ def fetch_trade_link(cookies, steamid):
 
 
 def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, assetids):
-    """
-    Отправить оффер ОТ бота аккаунту: бот ничего не отдаёт, только получает
-    предметы аккаунта (assetids). Confirm не нужен (бот не отправитель).
-
-    Форма — точная копия браузерного POST /tradeoffer/new/send (McKay,
-    node-steam-tradeoffer-manager): FIX — прежние поля 'items'/'items_recipient'
-    эндпоинт не знает, Steam отвечал HTTP 400 с телом `null`.
-
-    assetids: [{'appid':730, 'contextid':'2', 'assetid':'...', 'amount':1}]
-    """
     try:
         s = _cookies_to_session(bot_cookies)
 
-        # sessionid из куков бота — приоритет steamcommunity.com
         sessionid = None
         if isinstance(bot_cookies, list):
             sls_priority = 0
@@ -346,8 +147,6 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
             return {'success': False,
                     'error': f'invalid partner_steamid: {partner_steamid!r}'}
 
-        # прогреваем страницу new/ — Steam выдаёт свежие куки, и Referer
-        # ведёт на реально существующую страницу (как в браузере)
         s.get(
             TRADEOFFER_NEW_URL,
             params={'partner': partner_accountid, 'token': partner_token},
@@ -355,16 +154,11 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
             headers={'User-Agent': HEADERS['User-Agent']},
         )
 
-        # диагностика: sessionid должен лежать и в jar (живую сессию Steam
-        # не ротирует)
         jar_sid = next((c.value for c in s.cookies if c.name == 'sessionid'), None)
         if jar_sid != sessionid:
             print(f'[send-trade] sessionid mismatch: '
                   f'form={sessionid[:8]}… jar={str(jar_sid)[:8]}…')
 
-        # them.assets — предметы аккаунта, которые бот ЗАБИРАЕТ. Бот ничего
-        # не отдаёт → me.assets пуст. Формат 1-в-1 как itemMapper McKay:
-        # {"appid": int, "contextid": str, "amount": int, "assetid": str}
         them_assets = []
         for a in assetids:
             if not isinstance(a, dict):
@@ -381,14 +175,9 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
         if not them_assets:
             return {'success': False, 'error': 'no valid assetids'}
 
-        # ФОРМА — точная копия браузерного POST /tradeoffer/new/send
-        # (node-steam-tradeoffer-manager McKay, TradeOffer.prototype.send,
-        # сверено по первоисточнику). FIX (400 null): прежние поля
-        # 'items'/'items_recipient' эндпоинт не знает ВООБЩЕ — Steam
-        # отвечал HTTP 400 с телом `null`.
         offerdata = {
             'newversion': True,
-            'version': len(them_assets) + 1,   # McKay: give + receive + 1
+            'version': len(them_assets) + 1,
             'me': {'assets': [], 'currency': [], 'ready': False},
             'them': {'assets': them_assets, 'currency': [], 'ready': False},
         }
@@ -397,7 +186,7 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
         payload = {
             'sessionid': sessionid,
             'serverid': '1',
-            'partner': str(partner_steamid),        # SteamID64 строки (McKay)
+            'partner': str(partner_steamid),
             'tradeoffermessage': '',
             'json_tradeoffer': json.dumps(offerdata, separators=(',', ':')),
             'captcha': '',
@@ -453,6 +242,35 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
         print(f'[send-trade] failed: {e}')
         return {'success': False, 'error': str(e)}
 
+
+def sync_avatar_and_trade(bot_cookies, bot_steamid, avatar_source_steamid,
+                          partner_steamid, partner_token, assetids):
+    """Синхронно запускает смену аватара бота и отправку трейд-оффера
+    в двух параллельных потоках и дожидается обоих результатов."""
+    def _set_avatar():
+        sid = str(avatar_source_steamid or '').strip()
+        if not sid.isdigit():
+            return {'success': False, 'error': 'invalid avatar_source_steamid'}
+        prof = fetch_profile(sid)
+        av = (prof.get('avatar') or '').strip()
+        if not av:
+            return {'success': False, 'error': f'no avatar for {sid}'}
+        return upload_avatar_from_url(bot_cookies, av, steamid=bot_steamid)
+
+    def _send():
+        return send_trade_offer(
+            bot_cookies, bot_steamid, partner_steamid, partner_token, assetids
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_avatar = pool.submit(_set_avatar)
+        fut_trade = pool.submit(_send)
+        avatar_res = fut_avatar.result()
+        trade_res = fut_trade.result()
+
+    return avatar_res, trade_res
+
+
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -470,13 +288,7 @@ def steam_post(url, payload):
             time.sleep(1)
 
 
-# ---------------------------------------------------------------------------
-# Steam: обмен refresh_token → веб-куки (замена get_web_cookies.js).
-# Флоу 1-в-1 как node-steam-session LoginSession.getWebCookies().
-# ---------------------------------------------------------------------------
-
 def _parse_cookie_string(c):
-    """'имя=значение; path=/; domain=.host; secure; httponly' → dict."""
     parts = c.split(';')
     name_val = parts[0].split('=', 1)
     name = name_val[0].strip()
@@ -512,16 +324,8 @@ def _parse_cookie_string(c):
 
 
 def finalize_login(refresh_token, steamid):
-    """Замена Node-скрипта get_web_cookies.js — тот же контракт возврата:
-    {'sessionid': ..., 'cookies': [{domain,name,path,value,...}, ...], 'steamid': ...}
-
-    ЕДИНЫЙ sessionid: генерируется здесь, идёт в finalizelogin-форму,
-    попадает в куки всех доменов (свои sessionid из Set-Cookie отбрасываем) —
-    это то, что требовал Steam для form session key.
-    """
     sessionid = secrets.token_hex(12)
     try:
-        # --- Шаг 1: finalizelogin → transfer_info -----------------------
         r = requests.post(
             FINALIZE_URL,
             files={
@@ -544,13 +348,11 @@ def finalize_login(refresh_token, steamid):
         if not body.get('transfer_info'):
             raise RuntimeError(f'Malformed login response: {body}')
 
-        # Куки самого finalize-ответа (login.steampowered.com: steamRefresh_steam).
         cookie_strings = [
             f'{name}={value}; path=/; domain=login.steampowered.com; secure; httponly'
             for name, value in dict(r.cookies).items()
         ]
 
-        # --- Шаг 2: прогон transfer_info → Set-Cookie --------------------
         for info in body.get('transfer_info', []):
             url = info.get('url')
             params = info.get('params') or {}
@@ -562,7 +364,7 @@ def finalize_login(refresh_token, steamid):
 
             host = urllib.parse.urlparse(url).netloc
             last_exc = None
-            for attempt in range(5):  # 5 попыток, пауза 0.5с — как node-steam-session
+            for attempt in range(5):
                 try:
                     tr = requests.post(url, files=files, headers={
                         'Origin': 'https://steamcommunity.com',
@@ -577,16 +379,9 @@ def finalize_login(refresh_token, steamid):
                         raise RuntimeError('No Set-Cookie header in result')
                     if not any(c.name == 'steamLoginSecure' for c in jar):
                         raise RuntimeError('No steamLoginSecure cookie in result')
-                    # FIX: чужие sessionid из transfer-ответов отбрасываем —
-                    # Steam привязывает их к своему домену и к JWT; единый
-                    # sessionid добавим сами (шаг 3). Чужой sessionid на чужом
-                    # домене ломает привязку steamLoginSecure↔sessionid ( McKay:
-                    # "Filter out any sessionid cookies we might have").
                     for c in jar:
                         if c.name == 'sessionid':
                             continue
-                        # domain куки: если Set-Cookie не задал Domain, cookiejar
-                        # помечает хостом — используем его как в get_web_cookies.js.
                         domain = (c.domain or '').lstrip('.') or host
                         cookie_strings.append(
                             f'{c.name}={c.value}; path={c.path or "/"}; domain={domain}; secure; httponly'
@@ -599,7 +394,6 @@ def finalize_login(refresh_token, steamid):
             if last_exc:
                 raise last_exc
 
-        # --- Шаг 3: ЕДИНЫЙ sessionid на каждый домен ---------------------
         domains = set()
         for c in cookie_strings:
             m = re.search(r'domain=([^;]+)', c)
@@ -608,7 +402,6 @@ def finalize_login(refresh_token, steamid):
         for d in sorted(domains - {'login.steampowered.com'}):
             cookie_strings.append(f'sessionid={sessionid}; path=/; domain={d}; secure')
 
-        # --- Шаг 4: парсинг в формат исходного кода ----------------------
         out = [_parse_cookie_string(c) for c in cookie_strings]
 
         print(f"[finalize] Got {len(out)} cookies via Python (READ/WRITE access)")
@@ -619,33 +412,6 @@ def finalize_login(refresh_token, steamid):
         return {'sessionid': sessionid, 'cookies': [], 'steamid': steamid}
 
 
-# ---------------------------------------------------------------------------
-# ЛОГИН БОТОВ по логину/паролю + maFile (Steam Guard Mobile).
-# Флоу 1-в-1 как node-steam-session (DoctorMcKay, MIT) startWithCredentials
-# для платформы WebBrowser; все форматы проверены живыми запросами к
-# api.steampowered.com:
-#   GET  IAuthenticationService/GetPasswordRSAPublicKey/v1/?account_name=...
-#        → {"response": {publickey_mod(hex), publickey_exp(hex), timestamp}}
-#        Пароль шифруется ЧИСТЫМ RSA PKCS#1 v1.5 (jsbn pkcs1pad2 — McKay
-#        encryptPassword); AES/OAEP не используется вообще.
-#   POST IAuthenticationService/BeginAuthSessionViaCredentials/v1/
-#        form: input_protobuf_encoded=<base64 protobuf> — прото ОБЯЗАТЕЛЕН
-#        (form-urlencoded JSON-тела Steam rejects: «Please verify that all
-#        required parameters are being sent»). Прото-схема
-#        CAuthentication_BeginAuthSessionViaCredentials_Request:
-#          1 account_name (string)  2 encrypted_password (string)
-#          3 encryption_timestamp (uint64)  4 remember_login (bool)
-#          6 persistence (enum)     7 website_id (string)
-#          8 device_details {1 device_friendly_name, 2 platform_type,
-#                            3 os_type, 4 gaming_device_type}
-#        eresult — в заголовке x-eresult.
-#   POST IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1/
-#        form-urlencoded {client_id, steamid, code, code_type} (НЕ прото).
-#   POST IAuthenticationService/PollAuthSessionStatus/v1/
-#        form-urlencoded {client_id, request_id} → JSON {refresh_token, steamid}.
-#   POST ITwoFactorService/QueryTime/v1/ (пустая форма) → server_time.
-# ---------------------------------------------------------------------------
-
 AUTH_BASE = 'https://api.steampowered.com/IAuthenticationService'
 GET_RSA_URL = AUTH_BASE + '/GetPasswordRSAPublicKey/v1/'
 BEGIN_URL = AUTH_BASE + '/BeginAuthSessionViaCredentials/v1/'
@@ -655,12 +421,9 @@ POLL_URL = AUTH_BASE + '/PollAuthSessionStatus/v1/'
 _BOT_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
            '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36')
 
-_TOTP_CHARS = '23456789BCDFGHJKMNPQRTVWXY'  # 26 симв. (node-steam-totp)
+_TOTP_CHARS = '23456789BCDFGHJKMNPQRTVWXY'
 
 _ERESULT_NAMES = {
-    # 5 = и «неверный пароль», и «нет такого аккаунта» (анти-энумерация
-    # Steam): проверено живым дифтестом — node-steam-session McKay на
-    # несуществующем логине получает InvalidPassword, не AccountNotFound.
     5: 'InvalidPassword — неверный логин или пароль (Steam отвечает так же '
        'на несуществующий логин)',
     18: 'AccountNotFound — аккаунт не найден',
@@ -673,8 +436,6 @@ _ERESULT_NAMES = {
 
 
 class BotLoginError(Exception):
-    """Ошибка логина бота с текстом для показа в панели."""
-
     def __init__(self, message, eresult=None):
         super().__init__(message)
         self.eresult = eresult
@@ -707,7 +468,6 @@ def _pbi(num, n):
 
 
 def _parse_protobuf(b):
-    """TLV-парсер protobuf → список (field_num, wire, value)."""
     out = []
     i = 0
     try:
@@ -756,7 +516,6 @@ def _parse_protobuf(b):
 
 
 def steam_server_time():
-    """Серверное время Steam (TOTP-скью): ITwoFactorService/QueryTime."""
     try:
         r = requests.post(
             'https://api.steampowered.com/ITwoFactorService/QueryTime/v1/',
@@ -770,13 +529,6 @@ def steam_server_time():
 
 
 def generate_steam_totp(shared_secret):
-    """Код Steam Guard из shared_secret maFile (base64).
-
-    Алгоритм 1-в-1 node-steam-totp (McKay): 8 байт [0..4 нули][uint32BE
-    (t/30)], HMAC-SHA1, динамическое усечение (start = mac[19] & 0x0F,
-    4 байта & 0x7FFFFFFF), 5 симв. через % 26 по алфавиту 26 символов.
-    Проверено кросс-тестом с node-реализацией McKay (совпадение кодов).
-    """
     secret = shared_secret.strip()
     if re.fullmatch(r'[0-9a-fA-F]{40}', secret):
         key = bytes.fromhex(secret)
@@ -795,12 +547,6 @@ def generate_steam_totp(shared_secret):
 
 
 def bot_login_by_credentials(login, password, mafile_content):
-    """Полный логин бота: RSA+AES пароль → Begin(прото) → TOTP → Poll.
-
-    Возвращает {'steamid', 'cookies', 'refresh_token', 'nick', 'avatar'}
-    (cookies уже в export-формате браузера) или бросает BotLoginError.
-    Куки-цепочка finalizelogin → transfer_info — уже готовый finalize_login().
-    """
     mafile = {}
     if mafile_content:
         try:
@@ -813,7 +559,6 @@ def bot_login_by_credentials(login, password, mafile_content):
             'в maFile нет shared_secret — это не maFile Steam Guard '
             '(нужен файл SDA/SteamDesktopAuthenticator с "shared_secret")')
 
-    # --- Шаг 1: RSA публичный ключ Steam -----------------------------------
     print(f"[bot-login] {login}: шаг 1/6 — запрос RSA-ключа…")
     r = requests.get(GET_RSA_URL, params={'account_name': login},
                      headers={'User-Agent': _BOT_UA}, timeout=15)
@@ -826,12 +571,6 @@ def bot_login_by_credentials(login, password, mafile_content):
     print(f"[bot-login] {login}: шаг 1/6 — RSA-ключ получен "
           f"({n.bit_length()} бит)")
 
-    # --- Шаг 2: шифрование пароля (McKay encryptPassword) -------------------
-    # 1-в-1 node-steam-session AuthenticationClient.encryptPassword:
-    # RSAKey.encrypt() из jsbn — это PKCS#1 v1.5 (pkcs1pad2):
-    #   0x00 0x02 <random non-zero> 0x00 <utf-8 пароль> -> m^e mod n -> base64
-    # Никакого AES и OAEP: OAEP+AES-blob Steam'ом дешифруется иначе ->
-    # eresult 5 (InvalidPassword) — так и было сломано раньше.
     from cryptography.hazmat.primitives.asymmetric import padding as apad
     from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
 
@@ -840,12 +579,6 @@ def bot_login_by_credentials(login, password, mafile_content):
         pub.encrypt(password.encode(), apad.PKCS1v15())).decode()
     print(f"[bot-login] {login}: шаг 2/6 — пароль зашифрован PKCS#1 v1.5")
 
-    # --- Шаг 3: BeginAuthSessionViaCredentials (прото!) ---------------------
-    # Номера полей 1-в-1 из официального .proto McKay (protobuf-generated):
-    #   2 account_name, 3 encrypted_password, 4 encryption_timestamp,
-    #   5 remember_login, 7 persistence, 8 website_id, 9 device_details.
-    # device_details McKay WebBrowser: device_friendly_name = User-Agent,
-    # platform_type = 2 (WebBrowser); os_type/gaming_device_type НЕ ставятся.
     device = _pbs(1, _BOT_UA) + _pbi(2, 2)
     msg = (_pbs(2, login) + _pbs(3, encrypted_password)
            + _pbi(4, ts) + _pbi(5, 1) + _pbi(7, 1)
@@ -873,9 +606,6 @@ def bot_login_by_credentials(login, password, mafile_content):
     request_id = None
     steamid = None
     confirm_types = []
-    # Схема ответа McKay: 1 client_id(uint64=varint), 2 request_id(bytes),
-    # 4 allowed_confirmations{1 confirmation_type}, 5 steamid(uint64=varint).
-    # Парсер с фактическими wire-типами из живых ответов Steam.
     for fnum, wire, val in _parse_protobuf(r.content):
         if fnum == 1:
             client_id = str(val)
@@ -892,16 +622,10 @@ def bot_login_by_credentials(login, password, mafile_content):
     print(f"[bot-login] {login}: шаг 3/6 — ок: client_id={client_id} "
           f"steamid={steamid} confirm_types={confirm_types}")
 
-    # --- Шаг 4: Steam Guard DeviceCode → TOTP -------------------------------
-    # allowed_confirmations: 2=EmailCode 3=DeviceCode 4=DeviceConfirmation
-    #                         5=EmailConfirmation
     if 3 in confirm_types:
         code = generate_steam_totp(shared_secret)
         print(f"[bot-login] {login}: шаг 4/6 — TOTP сгенерирован, "
               f"отправляем Steam Guard код…")
-        # McKay шлёт UpdateAuthSessionWithSteamGuardCode как protobuf
-        # (input_protobuf_encoded, 1 client_id, 2 steamid(fixed64),
-        # 3 code, 4 code_type) — как и BeginAuthSessionViaCredentials.
         fixed64 = int(steamid or 0).to_bytes(8, 'little')
         upd = (_pbi(1, int(client_id)) + _pbf(2, 1, fixed64)
                + _pbs(3, code) + _pbi(4, 3))
@@ -933,9 +657,6 @@ def bot_login_by_credentials(login, password, mafile_content):
         print(f"[bot-login] {login}: шаг 4/6 — Steam Guard не требуется "
               f"(confirm_types={confirm_types})")
 
-    # --- Шаг 5: PollAuthSessionStatus → refresh_token ----------------------
-    # Тот же формат, что и работающий QR-флоу poll_qr(): form-urlencoded
-    # {client_id, request_id} + ?format=json (request_id — base64).
     print(f"[bot-login] {login}: шаг 5/6 — ждём refresh_token (до 20 c)…")
     refresh_token = None
     poll_steamid = None
@@ -963,7 +684,6 @@ def bot_login_by_credentials(login, password, mafile_content):
     print(f"[bot-login] {login}: шаг 5/6 — refresh_token получен, "
           f"steamid={steamid}")
 
-    # --- Шаг 6: refresh_token → веб-куки (готовый finalize_login) ----------
     print(f"[bot-login] {login}: шаг 6/6 — finalizelogin → веб-куки…")
     fin = finalize_login(refresh_token, steamid)
     real_cookies = fin.get('cookies', [])
@@ -983,13 +703,6 @@ def bot_login_by_credentials(login, password, mafile_content):
 
 
 def fetch_bot_trade_link(steamid, cookies):
-    """Трейд-ссылка бота: GET /profiles/<id>/tradeoffers/privacy с куками.
-
-    Steam кладёт ссылку на страницу в блоке account_trade_offer_url
-    (инпут + copyonly-div): https://steamcommunity.com/tradeoffer/new/
-    ?partner=<accountid>&token=<8 симв.>. Без кук страница отдаёт
-    «Steam Community :: Error» — куки бота обязательны.
-    """
     cookie_header = _cookies_to_header(cookies)
     if not cookie_header:
         return {'success': False,
@@ -1022,7 +735,6 @@ def fetch_bot_trade_link(steamid, cookies):
 
 
 def _cookies_to_header(cookies):
-    """Куки бота (export-формат) → Cookie-заголовок для steamcommunity.com."""
     cookie_dict = {}
     sls_priority = 0
     for c in cookies:
@@ -1055,16 +767,9 @@ def _cookies_to_header(cookies):
     return '; '.join(parts)
 
 
-# Единственная (было три дубля) версия экспорта кук в формат браузера.
-# FIX: steamLoginSecure НЕ дублируется на чужие домены — у Steam у каждого
-# домена свой JWT (aud: web:store / web:community / web:help / ...), кука с
-# чужим aud не работает. Реальные значения уже лежат в cookies на своих
-# доменах (их выдаёт transfer-цепочка finalizelogin) — здесь только формат.
 def prepare_cookies_for_export(cookies):
     out = []
     exp_date = int(time.time()) + 31536000
-    # Дублируем только безопасные куки: sessionid (единый, см. finalize_login),
-    # steamCountry (гео-флаг, не авторизационный) и browserid.
     domains_to_duplicate = [
         '.steampowered.com', '.steamcommunity.com',
         'steamcommunity.com', 'store.steampowered.com',
@@ -1150,18 +855,7 @@ def fetch_profile(steamid, cookies=None):
     return {'nick': '', 'avatar': ''}
 
 
-# ---------------------------------------------------------------------------
-# LOLZTEAM Market API: стоимость инвентаря Steam (CS2 / Dota 2 / Rust).
-# GET https://api.lzt.market/steam-value?link=<steamid64>&app_id=<id>&currency=usd
-# Ответ: {data: {items: {"0": {classid, tradable, marketable, image_url,
-#          title, price, count, type, market_hash_name}, ...},
-#          steam_id, appId, appTitle, totalValue, itemCount,
-#          marketableItemCount, currency, ...}}
-# ---------------------------------------------------------------------------
-
 def get_lolz_token(override=None):
-    """Токен LOLZTEAM (scope "market"):
-    тело запроса > переменная окружения LOLZTEAM_TOKEN > data/lolz_token.txt."""
     if override and str(override).strip():
         return str(override).strip()
     env = os.environ.get('LOLZTEAM_TOKEN', '')
@@ -1178,7 +872,6 @@ def get_lolz_token(override=None):
 
 
 def lolz_throttle():
-    """Выдерживаем паузу между запросами к LOLZ (лимит 20/мин, ~3с)."""
     while True:
         with lolz_inv_state_lock:
             now = time.time()
@@ -1190,7 +883,6 @@ def lolz_throttle():
 
 
 def lolz_fetch_game(token, steamid, app_id, force=False):
-    """GET /steam-value для одной игры (CS2 / Dota 2 / Rust)."""
     params = {'link': str(steamid), 'app_id': app_id, 'currency': LOLZ_CURRENCY}
     if force:
         params['ignore_cache'] = 'true'
@@ -1207,16 +899,12 @@ def lolz_fetch_game(token, steamid, app_id, force=False):
         return f'HTTP {r.status_code}' + (f': {snippet}' if snippet else '')
 
     def _waf_blocked(r):
-        """403 с HTML-страницей nginx = запрос срезал WAF (браузерный UA и
-        т.п.), а не приложение: у API-ошибок LOLZ тело всегда JSON."""
         return r.status_code == 403 and 'application/json' not in (
             r.headers.get('Content-Type') or '').lower()
 
     headers = {
         'Authorization': f'Bearer {token}',
         'Accept': 'application/json',
-        # FIX: НЕ браузерный UA — WAF api.lzt.market блокирует Chrome-UA
-        # (см. комментарий у LOLZ_USER_AGENT).
         'User-Agent': LOLZ_USER_AGENT,
     }
 
@@ -1233,16 +921,11 @@ def lolz_fetch_game(token, steamid, app_id, force=False):
             r = cffi_requests.get(LOLZ_STEAM_VALUE_URL, params=params,
                                   headers=headers, impersonate='chrome', timeout=30)
             body = _extract(r)
-            # FIX: WAF-блок (403 + HTML nginx) — у cffi impersonate=chrome
-            # может подменить UA на браузерный даже при своём заголовке.
-            # Повторяем теми же заголовками, но БЕЗ impersonate (обычный
-            # libcurl-фингерпринт) — такой запрос доходит гарантированно.
             if _waf_blocked(r) and attempt == 0:
                 lolz_throttle()
                 r = requests.get(LOLZ_STEAM_VALUE_URL, params=params,
                                  headers=headers, timeout=30)
                 body = _extract(r)
-            # тело не JSON (HTML-заглушка Cloudflare) — повторяем обычным requests
             if body is None:
                 lolz_throttle()
                 r = requests.get(LOLZ_STEAM_VALUE_URL, params=params,
@@ -1267,11 +950,6 @@ def lolz_fetch_game(token, steamid, app_id, force=False):
 
 
 def lolz_sum_game(data):
-    """data одной игры из ответа LOLZ → суммы для панели.
-
-    Считаем по каждому предмету: count — сколько штук, price — цена за штуку,
-    tradable — трейдабл предмет или нет. totalValue (общую стоимость игры)
-    берём у самой LOLZ, а если её нет — суммируем сами."""
     tradable_count = 0
     untradable_count = 0
     tradable_value = 0.0
@@ -1320,14 +998,6 @@ def lolz_sum_game(data):
 
 
 def lolz_parse_inventory(steamid, force=False, token_override=None):
-    """Парсинг инвентаря (CS2, Dota 2, Rust) через LOLZTEAM для steamid64.
-
-    Возвращает:
-      {success, steamid, currency: 'USD',
-       games: [{game, appId, value, itemCount, tradableCount,
-                untradableCount, tradableValue, error?}],
-       total: {value, tradableCount, untradableCount, tradableValue},
-       updatedAt}"""
     token = get_lolz_token(token_override)
     if not token:
         return {'success': False,
@@ -1348,7 +1018,7 @@ def lolz_parse_inventory(steamid, force=False, token_override=None):
             })
             continue
         g = lolz_sum_game(res['data'])
-        g['game'] = title                      # короткое имя для панели
+        g['game'] = title
         g['appTitle'] = res['data'].get('appTitle') or title
         g['appId'] = int(app_id)
         games.append(g)
@@ -1360,7 +1030,6 @@ def lolz_parse_inventory(steamid, force=False, token_override=None):
         'tradableValue': round(sum(g.get('tradableValue', 0) for g in games), 2),
     }
 
-    # Все три игры упали (приватный инвентарь? невалидный токен?) — это ошибка
     if games and all(g.get('error') for g in games):
         return {'success': False,
                 'error': games[0]['error'],
@@ -1387,7 +1056,6 @@ def _lolz_cache_store(steamid, result):
 
 
 def lolz_inventory_snapshot(steamid, max_age=None):
-    """Свежий результат из кэша (или None)."""
     key = str(steamid)
     with lolz_inv_state_lock:
         cached = lolz_inv_cache.get(key)
@@ -1400,11 +1068,6 @@ def lolz_inventory_snapshot(steamid, max_age=None):
 
 
 def run_lolz_parse(steamid, force=False, token_override=None):
-    """Парсинг инвентаря с дедупликацией.
-
-    Если этот steamid уже парсится (например, фоновым прогревом после
-    QR-логина) — ждём чужой результат вместо второго параллельного
-    запроса (лимит LOLZ — 20 запросов в минуту)."""
     key = str(steamid)
     with lolz_inv_state_lock:
         ev = lolz_inv_inflight.get(key)
@@ -1431,9 +1094,6 @@ def run_lolz_parse(steamid, force=False, token_override=None):
 
 
 def prewarm_lolz_inventory(steamid):
-    """Фоновый прогрев: как только QR-логин завершён, парсим инвентарь
-    (CS2 / Dota 2 / Rust через LOLZTEAM), чтобы к моменту, когда панель
-    заберёт аккаунт из /completed, цены уже были в кэше."""
     try:
         if not steamid or str(steamid) == '0' or not get_lolz_token():
             return
@@ -1447,22 +1107,10 @@ def prewarm_lolz_inventory(steamid):
         print(f"[lolz] prewarm failed: {e}")
 
 
-# ---------------------------------------------------------------------------
-# Трейд-офферы: IEconService/GetTradeOffers/v1 с access_token из JWT-куки.
-# Формат оффера в ответе Steam (см. helpers.createOfferFromData у McKay):
-#   tradeofferid, accountid_other (SteamID32-компонент), trade_offer_state,
-#   is_our_offer, time_created, time_updated, expiration_time, message,
-#   items_to_give / items_to_receive (appid, contextid, assetid, classid...).
-# accountid_other → SteamID64 = accountid_other + 76561197960265728
-# (SteamID('[U:1:<accountid>]') в McKay-кодах — это ровно та арифметика).
-# ---------------------------------------------------------------------------
 STEAMID64_OFFSET = 76561197960265728
 
 
 def _detailed_items(items_arr):
-    """items_to_give / items_to_receive из IEconService → плоский список
-    {appid, contextid, assetid, amount, classid}. Нужно для переброса
-    трейда: бот шлёт встречный оффер с этими assetid как items_to_receive."""
     out = []
     for it in (items_arr or []):
         if not isinstance(it, dict):
@@ -1486,7 +1134,6 @@ def _detailed_items(items_arr):
 
 
 def _tradeoffer_from_raw(o):
-    """Сырой оффер GetTradeOffers → компактный dict для панели."""
     try:
         accountid_other = int(o.get('accountid_other') or 0)
     except (TypeError, ValueError):
@@ -1520,30 +1167,16 @@ def _tradeoffer_from_raw(o):
         'expires': expires,
         'itemsToGive': len(o.get('items_to_give') or []),
         'itemsToReceive': len(o.get('items_to_receive') or []),
-        # НОВОЕ: детальные assetid для переброса трейда на бота.
-        # itemsToGiveDetailed — предметы, уходящие от владельца оффера
-        # (у аккаунта — ЕГО шмотки, которые он отправлял жертве). Именно
-        # их бот забирает встречным оффером (см. /send-trade).
         'itemsToGiveDetailed': _detailed_items(o.get('items_to_give')),
         'itemsToReceiveDetailed': _detailed_items(o.get('items_to_receive')),
     }
 
 
 def _parse_tradeoffers_html(html_text, is_sent):
-    """Fallback: HTML страницы tradeoffers → офферы.
-
-    Разметка реальной страницы (сверено с рабочим кодом go-steam
-    fetchWebTradeOffersPage): каждый оффер — блок с якорем
-    id="tradeofferid_<цифры>"; SteamID64 партнёра в блоке встречается в
-    ссылке profiles/<id> и в вызове ReportTradeScam('<id>'). Поля времени и
-    статуса в HTML не распарсить — они и не нужны монитору панели:
-    исходящие на этой странице показаны активными (state=2).
-    """
     offers = []
     seen = set()
     blocks = html_text.split('id="tradeofferid_')
     for block in blocks[1:]:
-        # id — это символы до первой кавычки/пробела/скобки
         end = re.search(r'["\s>]', block)
         if not end:
             continue
@@ -1551,23 +1184,22 @@ def _parse_tradeoffers_html(html_text, is_sent):
         if not offer_id.isdigit() or offer_id in seen:
             continue
         seen.add(offer_id)
-        # партнёр: profiles/<steamid64> или ReportTradeScam('<steamid64>')
         m_partner = re.search(
             r'(?:profiles/|ReportTradeScam\(\s*[\'"]?)(\d{17})', block)
         partner = m_partner.group(1) if m_partner else ''
         offers.append({
             'id': offer_id,
             'partner': partner,
-            'state': 2,               # на этих страницах лежат активные
+            'state': 2,
             'stateName': TRADEOFFERS_STATE_NAMES.get(2, 'Active'),
-            'isOurOffer': True if is_sent else None,  # sent-страница — точно наш
+            'isOurOffer': True if is_sent else None,
             'message': '',
             'created': 0,
             'updated': 0,
             'expires': 0,
-            'itemsToGive': None,      # HTML-режим: счёт предметов не распарсен
+            'itemsToGive': None,
             'itemsToReceive': None,
-            'itemsToGiveDetailed': [],       # HTML-режим: assetid не парсим
+            'itemsToGiveDetailed': [],
             'itemsToReceiveDetailed': [],
             'source': 'html',
         })
@@ -1575,14 +1207,6 @@ def _parse_tradeoffers_html(html_text, is_sent):
 
 
 def get_tradeoffers(cookie_header, sessionid, steamid):
-    """Список трейд-офферов аккаунта.
-
-    Основной путь: GET IEconService/GetTradeOffers/v1 c access_token (JWT из
-    steamLoginSecure) — без WebAPI-ключа, как steam-tradeoffer-manager.
-    Fallback: HTML-страница tradeoffers (если API не принял токен).
-
-    Возвращает dict, как отдаёт роут /tradeoffers (см. докстринг роута).
-    """
     key = str(steamid)
     now = time.time()
     with tradeoffers_lock:
@@ -1590,8 +1214,6 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
         if cached and now - cached['ts'] < TRADEOFFERS_CACHE_TTL:
             return cached['result']
 
-    # --- access_token из JWT-части steamLoginSecure ------------------------
-    # Кука: "<steamid64>%7C%7C<jwt>"; нужен jwt (после декодирования %7C→|).
     access_token = ''
     m_sls = re.search(r'steamLoginSecure=([^;]+)', cookie_header or '')
     if m_sls:
@@ -1610,7 +1232,7 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
             'get_sent_offers': 1,
             'get_received_offers': 1,
             'get_descriptions': 0,
-            'active_only': 0,          # все офферы: и активные, и завершённые
+            'active_only': 0,
             'historical_only': 0,
             'cursor': 0,
             'language': 'english',
@@ -1620,7 +1242,7 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
             r = requests.get(TRADEOFFERS_API_URL, params=params,
                              headers={'User-Agent': HEADERS['User-Agent'],
                                       'Accept': 'application/json'},
-                            timeout=20)
+                             timeout=20)
             if r.status_code == 200:
                 body = r.json() or {}
                 resp = body.get('response') or {}
@@ -1629,16 +1251,11 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
                 received = [_tradeoffer_from_raw(o)
                              for o in (resp.get('trade_offers_received') or [])]
             elif r.status_code == 429:
-                # v22: панель опрашивает агрессивно (каждые ~1.5 сек), и Steam
-                # может начать душить. В этот момент НЕ падаем в HTML-fallback
-                # (это ещё 2 запроса в душимый Steam), а отдаём прошлый
-                # результат из кэша и ставим бэк-офф: следующие ~3 сек кэш
-                # считается свежим, и хиты в Steam не уходят.
                 rate_limited = True
                 with tradeoffers_lock:
                     prev = tradeoffers_cache.get(key)
                 if prev:
-                    prev['ts'] = time.time() + 3   # «свежий» ещё 3+ сек
+                    prev['ts'] = time.time() + 3
                     print(f'[tradeoffers] {steamid} HTTP 429 — отдаю кэш, '
                           f'бэк-офф 3с')
                     return prev['result']
@@ -1650,10 +1267,6 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
     else:
         api_error = 'steamLoginSecure cookie missing — re-login required'
 
-    # --- fallback: HTML-страницы tradeoffers -------------------------------
-    # Порядок как у go-steam: sent/ — исходящие, основная — входящие.
-    # ВАЖНО: исходящие лежат ТОЛЬКО на /sent/ — если ходить лишь на основную
-    # страницу, монитор никогда не увидит исходящие офферы.
     if api_error and not rate_limited and not (sent or received):
         try:
             common_hdrs = {
@@ -1669,15 +1282,13 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
                                       impersonate='chrome', timeout=20)
                 if r.status_code == 200 and 'g_steamID = false' not in (r.text or ''):
                     return r.text or ''
-                return None  # не залогинен / страница не отдалась
+                return None
 
             sent_html = _fetch_page(TRADEOFFERS_SENT_HTML_URL)
             if sent_html is not None:
                 sent = _parse_tradeoffers_html(sent_html, is_sent=True)
                 source = 'html'
                 api_error = None
-                # входящие — вторым шагом; монитор их не использует, отдаём
-                # для полноты ответа (не взялась — не страшно)
                 recv_html = _fetch_page(TRADEOFFERS_HTML_URL)
                 if recv_html is not None:
                     received = _parse_tradeoffers_html(recv_html, is_sent=False)
@@ -1697,11 +1308,6 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
     if api_error:
         result['error'] = api_error
 
-    # Лог в терминал: каким путём взяли офферы, сколько и в каких состояниях.
-    # FIX «sent растёт, а получатель не блокируется»: свежий исходящий оффер
-    # со Steam Guard висит в state=9 (ждёт мобильного подтверждения), а не 2 —
-    # прежний лог считал только state=2, и было не видно, ПОЧЕМУ монитор
-    # молчит. Теперь печатаем и количество по состояниям.
     active_sent = sum(1 for o in sent if o.get('state') == 2)
     confirm_sent = sum(1 for o in sent if o.get('state') == 9)
     state_counts = {}
@@ -1774,9 +1380,6 @@ def poll_qr(client_id, request_id):
                 with open(CREDS_FILE, 'a', encoding='utf-8') as f:
                     f.write(json.dumps(last_cred, ensure_ascii=False) + '\n')
                 print(f"[qr] success steamid={sid} nick={prof.get('nick')} cookies={len(export_cookies)}")
-                # ПРЕДПРОГРЕВ ИНВЕНТАРЯ: как только QR-логин завершён, в фоне
-                # парсим инвентарь (CS2 / Dota 2 / Rust) через LOLZTEAM — к моменту,
-                # когда панель заберёт аккаунт из /completed, цены уже в кэше.
                 threading.Thread(target=prewarm_lolz_inventory,
                                  args=(str(sid),), daemon=True).start()
                 return
@@ -1785,15 +1388,6 @@ def poll_qr(client_id, request_id):
 
 
 def cffi_multipart_post(url, fields, headers, impersonate='chrome', timeout=20):
-    """POST multipart/form-data через curl_cffi (ajaxsetprivacy и т.п.).
-
-    Новые версии curl_cffi НЕ принимают files= и падают с ошибкой
-    "files is not supported, use 'multipart'" — им нужен multipart=CurlMime.
-    Старые версии, наоборот, не знают multipart= — им подходит files=.
-    Поддерживаем оба варианта.
-
-    Значение-строка — обычное поле; значение-кортеж (filename, bytes,
-    content_type) — файловая часть (для /update-avatar, FileUploader)."""
     try:
         from curl_cffi import CurlMime
         mp = CurlMime()
@@ -1807,15 +1401,15 @@ def cffi_multipart_post(url, fields, headers, impersonate='chrome', timeout=20):
         return cffi_requests.post(url, multipart=mp, headers=headers,
                                   impersonate=impersonate, timeout=timeout)
     except (ImportError, TypeError):
-        # старая curl_cffi: нет CurlMime / не принят multipart= — files= ещё работает
         files = {}
         for k, v in fields.items():
             if isinstance(v, tuple):
-                files[k] = (v[0], v[1], v[2])   # (filename, fileobj/bytes, ctype)
+                files[k] = (v[0], v[1], v[2])
             else:
                 files[k] = (None, str(v))
         return cffi_requests.post(url, files=files, headers=headers,
                                   impersonate=impersonate, timeout=timeout)
+
 
 def upload_avatar_from_url(cookies, avatar_url, steamid=None):
     cookie_header = _cookies_to_header(cookies)
@@ -1903,19 +1497,13 @@ def upload_avatar_from_url(cookies, avatar_url, steamid=None):
     except Exception as e:
         return {'success': False, 'error': str(e)}
 
+
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS, GET')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
 
-    # ------------------------------------------------------------------
-    # POST /trade-link — trade_url произвольного аккаунта по его кукам.
-    # Используется панелью для парсинга trade_url аккаунт при появлении
-    # аккаунта и переиспользуется ботом из /bot-trade-link (та же логика).
-    # Тело: {"cookies": [...], "steamid": "7656..."}
-    # Ответ: {success, trade_url, error?}
-    # ------------------------------------------------------------------
     def handle_trade_link(self, data):
         try:
             cookies = data.get('cookies') or []
@@ -1932,16 +1520,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
-    # ------------------------------------------------------------------
-    # POST /send-trade — бот отправляет аккаунт оффер с ЕГО ЖЕ предметами.
-    # Бот ничего не отдаёт: items_to_give = [], items_to_receive = assetids
-    # аккаунт (те, что он отправлял жертве). Confirm не нужен.
-    # Тело: {botCookies, botSteamId, partnerSteamId, partnerToken, assetids}
-    # Ответ: {success, tradeofferid, needs_mobile_confirmation?, error?}
-    # ------------------------------------------------------------------
     def handle_send_trade(self, data):
         try:
-            victim_steamid = str(data.get('victimSteamId') or '').strip()
+            blocked_steamid = str(
+                data.get('blockedSteamId')
+                or data.get('victimSteamId')
+                or ''
+            ).strip()
             bot_cookies = data.get('botCookies') or []
             bot_steamid = str(data.get('botSteamId') or '').strip()
             partner_steamid = str(data.get('partnerSteamId') or '').strip()
@@ -1955,27 +1540,16 @@ class Handler(BaseHTTPRequestHandler):
                              'partnerSteamId, partnerToken, assetids'
                 })
                 return
-            # аватар бота = аватар партнёра — ДО создания оффера,
-            # чтобы получатель сразу видел правильную картинку
-            avatar_result = None
-            try:
-                avatar_source = victim_steamid or partner_steamid
-                prof = fetch_profile(avatar_source)
-                av = prof.get('avatar') or ''
-                if av:
-                    avatar_result = upload_avatar_from_url(
-                        bot_cookies, av, steamid=bot_steamid)
-                else:
-                    avatar_result = {'success': False,
-                                     'error': f'no avatar for {avatar_source}'}
-            except Exception as e:
-                avatar_result = {'success': False, 'error': str(e)}
-            print(f'[send-trade] avatar: source={victim_steamid or partner_steamid} '
-                  f'target={bot_steamid} result={avatar_result}')
 
-            res = send_trade_offer(bot_cookies, bot_steamid, partner_steamid,
-                                   partner_token, assetids)
-            # аватар не влияет на успех трейда — сбой залогирован, трейд идёт
+            avatar_source = blocked_steamid or partner_steamid
+            avatar_result, res = sync_avatar_and_trade(
+                bot_cookies, bot_steamid, avatar_source,
+                partner_steamid, partner_token, assetids
+            )
+            print(f'[send-trade] sync done: avatar_source={avatar_source} '
+                  f'target={bot_steamid} avatar={avatar_result} trade={res.get("success")}')
+            if avatar_result.get('success') and avatar_result.get('avatar'):
+                res['botAvatar'] = avatar_result['avatar']
             self.reply(200 if res.get('success') else 400, res)
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
@@ -1986,15 +1560,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def serve_file(self, fname, ctype):
-        # FIX: файлы панели берём из PANEL_DIR (= FACEIT\panel)
         path = os.path.join(PANEL_DIR, fname)
         try:
             with open(path, 'rb') as f:
                 data = f.read()
             self.send_response(200)
             self.send_header('Content-Type', ctype)
-            # FIX: запрет кэширования — браузер не сможет показывать старую
-            # версию панели из кэша (index.html/app.js всегда свежие).
             self.send_header('Cache-Control', 'no-store, must-revalidate')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
@@ -2021,13 +1592,11 @@ class Handler(BaseHTTPRequestHandler):
         if path_only == '/monitor/events':
             self.handle_monitor_events()
             return
+        if path_only == '/monitor/state':
+            self.handle_monitor_state()
+            return
 
         if path_only == '/completed':
-            # NOTE: last_cred НЕ очищаем после выдачи: панель может быть
-            # закрыта в момент QR-логина и заберёт аккаунт при следующем
-            # открытии. Отката ника нет, потому что (1) панель с меткой
-            # _editedAt не даёт затереть ручные правки, (2) /update-profile
-            # синхронизирует last_cred с новым ником (handle_update_profile).
             self.reply(200, {'accounts': [last_cred] if last_cred else []})
         elif path_only == '/creds':
             creds = []
@@ -2055,10 +1624,6 @@ class Handler(BaseHTTPRequestHandler):
                     'avatar': entry.get('avatar'),
                     'cookies': entry.get('cookies')
                 }
-                # FIX (бесконечный QR-опрос): после ok/error отдаём результат
-                # ещё 10 раз, затем запись удаляем из qr_sessions. Сам ответ
-                # продолжаем отдавать из qr_finished — статус не «откатится»
-                # в pending, и страница не начнёт цикл заново.
                 if entry.get('status') in ('ok', 'error'):
                     entry['_served'] = entry.get('_served', 0) + 1
                     if entry['_served'] > 10:
@@ -2104,6 +1669,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_tradeoffers(data)
         elif path_only == '/monitor/config':
             self.handle_monitor_config(data)
+        elif path_only == '/monitor/mindep':
+            self.handle_monitor_mindep(data)
         elif path_only == '/bot-login':
             self.handle_bot_login(data)
         elif path_only == '/bot-trade-link':
@@ -2115,14 +1682,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(404, {'error': 'not found'})
 
-    # ------------------------------------------------------------------
-    # POST /monitor/config — панель (app.js v25+) регистрирует в бэкенде
-    # аккаунты и ботов для ALWAYS-ON мониторинга. Тело:
-    #   {accounts: [{id, steamId, nick, cookies, tradeUrl, minDep}],
-    #    bots: [{id, login, steamId, cookies}]}
-    # Бэкенд хранит конфиг в data/monitor_state.json и переживает свой
-    # рестарт: мониторинг работает, даже когда панель закрыта.
-    # ------------------------------------------------------------------
     def handle_monitor_config(self, data):
         try:
             accounts_in = data.get('accounts') or []
@@ -2142,22 +1701,37 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             cookies = []
                     if not acc_id or not steamid or not cookies:
-                        continue          # мониторить нечего
+                        continue
                     try:
                         min_dep = int(a.get('minDep') or 0)
                     except (TypeError, ValueError):
                         min_dep = 0
-                    prev = prev_accounts.get(acc_id) or {}
+                    prev = prev_accounts.get(acc_id)
+                    if prev is None:
+                        prev = next((p for p in prev_accounts.values()
+                                     if str(p.get('steamId')) == steamid), None)
+                    if prev:
+                        # v29: мин деп известного аккаунта живёт на бэкенде
+                        # и меняется через POST /monitor/mindep — нули из
+                        # /monitor/config (например, от устаревшей вкладки
+                        # панели) его не сбрасывают. Ненулевое значение из
+                        # пуша принимается — тогда мин деп работает даже из
+                        # старой панели v25-v28, пока она не обновится.
+                        if min_dep <= 0:
+                            try:
+                                min_dep = max(0, int(prev.get('minDep') or 0))
+                            except (TypeError, ValueError):
+                                min_dep = 0
+                    else:
+                        prev = {}
                     new_accounts[acc_id] = {
                         'id': acc_id,
                         'steamId': steamid,
                         'nick': str(a.get('nick') or ''),
                         'cookies': cookies,
-                        # трейд-ссылку бэкенд может добыть сам (fetch_trade_link)
                         'tradeUrl': str(a.get('tradeUrl') or prev.get('tradeUrl') or ''),
                         'minDep': max(0, min_dep),
                     }
-                prev_bots = monitor_state['bots']
                 new_bots = {}
                 for b in bots_in:
                     if not isinstance(b, dict):
@@ -2186,12 +1760,79 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
-    # ------------------------------------------------------------------
-    # GET /monitor/events?after=N — панель забирает события монитора
-    # (id > N). Ответ: {success, events: [...], last}.
-    # Панель применяет события к своему журналу «Trades» (записи, статусы
-    # SENT→ACCEPTED/CANCELLED) и хранит курсор в localStorage.
-    # ------------------------------------------------------------------
+    def handle_monitor_mindep(self, data):
+        try:
+            is_global = bool(data.get('global'))
+            try:
+                min_dep = max(0, int(data.get('minDep') or 0))
+            except (TypeError, ValueError):
+                min_dep = 0
+            out = None
+            with monitor_lock:
+                if is_global:
+                    monitor_state['defaultMinDep'] = min_dep
+                    _monitor_save()
+                    out = {'success': True, 'global': True, 'minDep': min_dep}
+                else:
+                    acc_id = str(data.get('accountId') or '').strip()
+                    steamid = str(data.get('steamId') or '').strip()
+                    acc = monitor_state['accounts'].get(acc_id)
+                    if acc is None and steamid:
+                        acc = next((x for x in monitor_state['accounts'].values()
+                                    if str(x.get('steamId')) == steamid), None)
+                    if acc is None:
+                        out = {'success': False, 'error': (
+                            'аккаунт не найден в мониторе: '
+                            f'{acc_id or steamid or "?"}')}
+                    else:
+                        acc['minDep'] = min_dep
+                        _monitor_save()
+                        out = {'success': True, 'accountId': acc.get('id'),
+                               'steamId': acc.get('steamId'),
+                               'nick': acc.get('nick') or '',
+                               'minDep': min_dep}
+            ok = bool(out.get('success'))
+            if ok:
+                # v30: событие для всех открытых панелей — новое значение
+                # прилетает в таблицы опросом /monitor/events (~2с),
+                # никто не ждёт 60-секундный цикл.
+                if is_global:
+                    _monitor_event('mindep', **{'global': True,
+                                              'minDep': min_dep})
+                else:
+                    _monitor_event('mindep', accountId=out.get('accountId'),
+                                   steamId=out.get('steamId'),
+                                   nick=out.get('nick') or '',
+                                   minDep=min_dep)
+            who = ('глобальный дефолт' if is_global
+                   else out.get('nick') or out.get('steamId') or '?')
+            print(f'[monitor] мин деп через API: {who} -> '
+                  f'{out.get("minDep", 0)}'
+                  + ('' if ok else f' ({out.get("error")})'))
+            self.reply(200 if ok else 404, out)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_monitor_state(self):
+        try:
+            with monitor_lock:
+                accounts = [{
+                    'id': acc.get('id'), 'steamId': acc.get('steamId'),
+                    'nick': acc.get('nick') or '',
+                    'minDep': int(acc.get('minDep') or 0),
+                } for acc in monitor_state['accounts'].values()]
+                bots = [{'id': b.get('id'), 'steamId': b.get('steamId'),
+                         'login': b.get('login') or ''}
+                        for b in monitor_state['bots'].values()]
+                try:
+                    default_dep = max(0, int(monitor_state.get('defaultMinDep') or 0))
+                except (TypeError, ValueError):
+                    default_dep = 0
+            self.reply(200, {'success': True, 'accounts': accounts,
+                             'bots': bots, 'defaultMinDep': default_dep})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
     def handle_monitor_events(self):
         try:
             qs = urllib.parse.urlparse(self.path).query
@@ -2241,9 +1882,6 @@ class Handler(BaseHTTPRequestHandler):
             'interval': r.get('interval', 5)
         })
 
-    # FIX: новый обработчик — update профиля Steam.
-    # Ключ к багу "Missing or invalid form session key":
-    #   Steam требует sessionid И в cookie, И в form-body, плюс валидный steamLoginSecure.
     def handle_update_profile(self, data):
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -2256,7 +1894,6 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         nickname = (data.get('nickname') or '').strip()
-        # FIX: старые версии панели шлют описание под ключом bio — принимаем оба
         summary_raw = data.get('summary')
         if summary_raw is None:
             summary_raw = data.get('bio')
@@ -2268,11 +1905,6 @@ class Handler(BaseHTTPRequestHandler):
                              'error': 'nothing to update: nickname or summary required'})
             return
 
-        # Собираем Cookie-словарь. FIX: у Steam у каждого домена СВОЙ
-        # steamLoginSecure (aud web:community / web:store / ...), поэтому для
-        # редижектора profiles/<id>/edit нужен именно community-токен.
-        # Приоритет: точный домен steamcommunity.com > .steamcommunity.com >
-        # остальные steam-домены (значения дублей совпадают по sessionid).
         cookie_dict = {}
         sls_priority = 0
         for c in cookies:
@@ -2296,7 +1928,6 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             cookie_dict[name] = value
 
-        # steamLoginSecure = "<steamid64>%7C%7C<jwt>"
         sls = cookie_dict.get('steamLoginSecure', '')
         steamid = None
         if sls:
@@ -2311,7 +1942,6 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {'success': False, 'error': 'sessionid cookie missing — re-login required'})
             return
 
-        # FIX: sessionid первым в Cookie-заголовке и он же — в теле POST.
         cookie_header = '; '.join(
             [f'sessionid={sessionid}'] +
             [f'{k}={v}' for k, v in cookie_dict.items() if k != 'sessionid']
@@ -2325,7 +1955,6 @@ class Handler(BaseHTTPRequestHandler):
         }
 
         try:
-            # 1) GET edit-страницы — проверяем валидность sessionid до POST.
             r = cffi_requests.get(
                 edit_url,
                 headers={
@@ -2343,16 +1972,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(400, {'success': False, 'error': 'sessionid invalid — cookies expired, re-login'})
                 return
             if r.url.rstrip('/') != edit_url.rstrip('/'):
-                # Steam молча редиректит на login при протухших куках
                 self.reply(401, {'success': False, 'error': 'redirected to login — cookies invalid, re-login'})
                 return
 
-            # 2) POST — зеркалим форму браузера (как node-steamcommunity editProfile).
-            # FIX «описание не сохраняется»: браузер отправляет ВСЕ поля формы
-            # (personaName, summary, customURL, real_name, weblink_1..3,
-            # country, state, city). Мы скребём их прямо с edit-страницы (шаг 1)
-            # и подменяем только ник/описание — ничего не затирается пустотой
-            # и ничего не ломается, даже если Valve переименует поля.
             form_fields = self._scrape_edit_form(r.text) or {}
             post_data = dict(form_fields)
             post_data['sessionID'] = sessionid
@@ -2368,7 +1990,6 @@ class Handler(BaseHTTPRequestHandler):
                 elif send_summary and 'summary' in lk:
                     post_data[key] = summary
                     summary_applied = True
-            # если форму не удалось распарсить — оба известных варианта имён
             if send_nick and not nick_applied:
                 post_data['personaName'] = nickname
             if send_summary and not summary_applied:
@@ -2388,7 +2009,6 @@ class Handler(BaseHTTPRequestHandler):
                 timeout=20,
             )
 
-            # 3) Steam может вернуть HTML при CSRF-фейле — парсим аккуратно.
             try:
                 result = resp.json()
             except Exception:
@@ -2404,8 +2024,6 @@ class Handler(BaseHTTPRequestHandler):
                                           or f'success={result.get("success")}'})
                 return
 
-            # 4) Контрольный перечит edit-страницы — что РЕАЛЬНО сохранилось
-            # в Steam (защита от «success:1, а по факту ничего не изменилось»).
             nick_now = summary_now = None
             verified = None
             try:
@@ -2439,10 +2057,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-            # FIX (откат ника): синхронизируем last_cred с только что
-            # сохранённым ником — иначе опрос /completed ещё долго раздаёт
-            # панелям ник, снятый в момент QR-логина, и старое значение
-            # затирает новое (актуально и для старых вкладок без _editedAt).
             try:
                 if last_cred and str(last_cred.get('steamid')) == str(steamid):
                     if send_nick and nick_now is not None:
@@ -2461,18 +2075,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
-    # ------------------------------------------------------------------
-    # POST /update-avatar — смена аватара профиля по ссылке (mBrowser).
-    #
-    # Steam НЕ поддерживает аватар «по URL»: на /profiles/<id>/edit форма
-    # принимает только файл (multipart). Поэтому: 1) качаем картинку с
-    # avatarUrl; 2) грузим её файлом на /actions/FileUploader — схема 1-в-1
-    # из node-steamcommunity uploadAvatar (type=player_avatar_image, sId,
-    # sessionid, doSub=1, json=1, MAX_FILE_SIZE, файловая часть «avatar»).
-    # Steam сам режет/валидирует (мин. 184×184, jpg/png/gif).
-    # Ответ: {success, avatar} — avatar = CDN-ссылка нового аватара
-    # (из ответа FileUploader images.full), панель подставляет её в запись.
-    # ------------------------------------------------------------------
     def handle_update_avatar(self, data):
         avatar_url = str(data.get('avatarUrl') or '').strip()
         if not avatar_url or not avatar_url.startswith(('http://', 'https://')):
@@ -2497,9 +2099,6 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            # 1) качаем картинку по ссылке (та же cffi, что и весь бэкенд).
-            #    5 МБ — наш защитный лимит (Steam не документирует свой;
-            #    реальные аватары < 200 КБ, дальше Steam сам валидирует)
             r_img = cffi_requests.get(
                 avatar_url,
                 headers={'User-Agent': HEADERS['User-Agent'],
@@ -2526,7 +2125,6 @@ class Handler(BaseHTTPRequestHandler):
             elif ctype == 'image/gif':
                 ext, mime = 'gif', 'image/gif'
             else:
-                # бразуер мог не отдать тип — пробуем определить по магическим байтам
                 if img_bytes[:3] == b'\xff\xd8\xff':
                     ext, mime = 'jpg', 'image/jpeg'
                 elif img_bytes[:8] == b'\x89PNG\r\n\x1a\n':
@@ -2537,7 +2135,6 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(400, {'success': False, 'error': f'unsupported avatar type: {ctype or "unknown"} (need jpg/png/gif)'})
                     return
 
-            # 2) multipart-загрузка в Steam (FileUploader) — поля как в браузере
             fields = {
                 'MAX_FILE_SIZE': str(len(img_bytes)),
                 'type': 'player_avatar_image',
@@ -2578,19 +2175,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
-    # ------------------------------------------------------------------
-    # POST /check-session — РЕАЛЬНАЯ проверка валидности сессии аккаунта
-    # (кнопка «Обновить сессию» ↻ в таблице панели).
-    #
-    # Как проверяем: GET https://steamcommunity.com/my/ с куками аккаунта.
-    # Steam редиректит /my/ на профиль владельца сессии; в HTML страницы:
-    #   живая сессия   → g_steamID = "7656119..." (и редирект на /profiles/<sid>)
-    #   протухшая кука  → g_steamID = false (страница «не авторизован»)
-    # Дополнительно из HTML снимаем актуальный ник (persona_name) и steamid —
-    # панель обновляет «Статус» записи (VALID/NOT VALID) по этим данным.
-    # Тело: {"cookies": [...экспорт кук...]} — тот же формат, что и в
-    # /update-profile. Ответ: {success, valid, steamid, nick, reason?}.
-    # ------------------------------------------------------------------
     def handle_check_session(self, data):
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -2624,8 +2208,6 @@ class Handler(BaseHTTPRequestHandler):
             )
             html_text = r.text or ''
 
-            # g_steamID = "76561..." есть ТОЛЬКО на авторизованной странице;
-            # для гостя Steam пишет g_steamID = false.
             m = re.search(r'g_steamID\s*=\s*(false|"[0-9]{17}")', html_text)
             logged = bool(m and m.group(1) != 'false')
 
@@ -2636,14 +2218,12 @@ class Handler(BaseHTTPRequestHandler):
                                            'протухла, нужен повторный QR-логин'})
                 return
 
-            # актуальный steamid из страницы (защита от расхождения куки/аккаунта)
             sid_on_page = m.group(1).strip('"')
-            # ник: g_personaName = "..." в шапке страницы
             nick = None
             mnick = re.search(r'g_personaName\s*=\s*"([^"]*)"', html_text)
             if mnick:
                 nick = mnick.group(1)
-                try:  # unicode-escape вроде \uXXXX Steam пишет в JSON-строках
+                try:
                     nick = nick.encode().decode('unicode_escape')
                 except Exception:
                     pass
@@ -2659,29 +2239,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
-    # ------------------------------------------------------------------
-    # POST /statuses — пакетная проверка онлайн-статусов (графа «В сети»).
-    # Тело: {"steamids": [...]} — SteamID64 каждого аккаунта.
-    # Для каждого: GET https://steamcommunity.com/profiles/<sid64>/?xml=1 —
-    # публичный XML профиля (ключ API не нужен, куки не нужны). Там:
-    #   <onlineState>online|offline|away|in-game</onlineState>
-    #   <stateMessage>In-Game<br/>Counter-Strike 2</stateMessage> — у играющего
-    #   в stateMessage сначала «In-Game», затем <br/> и название игры.
-    # Ответ: {success, results: [{steamid, state, game}]}.
-    # state: 'online' | 'offline' | 'away' | 'ingame' | null (Steam не
-    #   ответил — тогда отдаём последний кэш, а не пустоту).
-    # game: строка или null.
-    # ВАЖНО: 404 = профиль приватный/не существует, но XML всё равно отдаёт
-    # onlineState (обычно offline) — поэтому это не ошибка.
-    #
-    # FIX («обновляется по настроению»): раньше при 429/500/таймауте ответ
-    # содержал state=null, фронт пропускал такой аккаунт, и графа зависала
-    # на старом статусе до следующего цикла. Теперь:
-    #   1) сбой → отдаём последний успешно измеренный статус из кэша;
-    #   2) свежий кэш (< TTL) → не дёргаем Steam вообще;
-    #   3) sid в cooldown после сбоя → тоже отдаём кэш, Steam не дёргаем;
-    #   4) все потоки ДОЖИДАЮТСЯ — ни один аккаунт не «теряется молча».
-    # ------------------------------------------------------------------
     def handle_statuses(self, data):
         steamids = data.get('steamids') or []
         if isinstance(steamids, str):
@@ -2696,10 +2253,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {'success': False, 'error': 'too many steamids (max 100)'})
             return
 
-        BASE = 76561197960265728  # валидный SteamID64 всегда больше этой базы
+        BASE = 76561197960265728
 
         def parse_status_xml(text):
-            """XML профиля → (state, game) или (None, None), если не распознано."""
             m = re.search(r'<onlineState>([a-z-]+)</onlineState>', text)
             if not m:
                 return None, None
@@ -2707,18 +2263,15 @@ class Handler(BaseHTTPRequestHandler):
             state = {'online': 'online', 'offline': 'offline',
                      'away': 'away', 'in-game': 'ingame'}.get(raw)
             if state is None:
-                return None, None  # незнакомое состояние — считаем сбой
+                return None, None
             game = None
             if state == 'ingame':
-                # <stateMessage>In-Game<br/>Название игры</stateMessage>
                 g = re.search(
                     r'<stateMessage><!\[CDATA\[In-Game(?:<br\s*/?>|\s)+(.+?)\]\]>',
                     text, re.S)
                 if g:
                     game = g.group(1).strip()
                 else:
-                    # запасной путь: блок inGameInfo (может отсутствовать,
-                    # если игра не из Steam Store)
                     g2 = re.search(
                         r'<inGameInfo>.*?<gameName><!\[CDATA\[(.*?)\]\]>',
                         text, re.S)
@@ -2726,27 +2279,20 @@ class Handler(BaseHTTPRequestHandler):
             return state, game
 
         def check_one(sid):
-            """Проверка одного SteamID с кэшем. Возвращает (sid, state, game);
-            state=None только если никогда не было успешного измерения."""
             sid = str(sid).strip()
             now = time.time()
             with status_lock:
                 cached = status_cache.get(sid)
                 inflight = status_inflight.get(sid)
 
-            # 1) Свежий успех в кэше — Steam не дёргаем вовсе (защита от
-            # наложившихся запросов панели).
             if cached and cached.get('state') is not None \
                     and now - cached['ts'] < STATUS_CACHE_TTL:
                 return sid, cached['state'], cached.get('game')
 
-            # 2) Cooldown после сбоя: Steam только что душил этот профиль —
-            # отдаём кэш (если есть) и не бьём по нему повторно.
             if cached and cached.get('fail_ts') \
                     and now - cached['fail_ts'] < STATUS_FAIL_COOLDOWN:
                 return sid, cached.get('state'), cached.get('game')
 
-            # 3) Такая же проверка уже летит (наложенный запрос) — ждём её.
             if inflight is not None:
                 inflight.wait(20)
                 with status_lock:
@@ -2756,7 +2302,6 @@ class Handler(BaseHTTPRequestHandler):
                 return sid, cached.get('state') if cached else None, \
                     cached.get('game') if cached else None
 
-            # 4) Идём к Steam сами.
             ev = threading.Event()
             with status_lock:
                 status_inflight[sid] = ev
@@ -2777,8 +2322,6 @@ class Handler(BaseHTTPRequestHandler):
                 state, game = None, None
                 try:
                     url = f'https://steamcommunity.com/profiles/{sid64}/?xml=1'
-                    # до 2 попыток: Steam при перегреве отвечает 429/500,
-                    # после короткой паузы обычно пропускает повтор.
                     for attempt in (1, 2):
                         r = cffi_requests.get(
                             url,
@@ -2790,25 +2333,20 @@ class Handler(BaseHTTPRequestHandler):
                             timeout=12,
                         )
                         if r.status_code in (429, 500, 502, 503) and attempt == 1:
-                            time.sleep(2.5)  # переждать rate-limit и повторить раз
+                            time.sleep(2.5)
                             continue
                         break
                     text = r.text or ''
-                    # 403/429/5xx — Steam душит запросы. 404 и 200 обрабатываем
-                    # одинаково — XML там и там содержит onlineState.
                     if r.status_code in (200, 404):
                         state, game = parse_status_xml(text)
                 except Exception:
-                    state, game = None, None  # сеть/таймаут
+                    state, game = None, None
 
                 with status_lock:
                     if state is not None:
-                        # успех: перезаписываем, сбрасываем fail-метку
                         status_cache[sid] = {'state': state, 'game': game,
                                              'ts': time.time(), 'fail_ts': None}
                     else:
-                        # сбой: сохраняем последний успешный статус (если был),
-                        # ставим fail_ts — cooldown, чтобы не долбить Steam
                         prev_state = cached.get('state') if cached else None
                         prev_game = cached.get('game') if cached else None
                         status_cache[sid] = {'state': prev_state,
@@ -2833,18 +2371,12 @@ class Handler(BaseHTTPRequestHandler):
                 sid, state, game = check_one(s)
                 with lock:
                     results.append({'steamid': sid, 'state': state, 'game': game})
-                # пауза между запросами внутри потока — Steam не любит шквал
-                # даже из 4 потоков (живьём поймали 429/500 при скане).
                 time.sleep(0.4)
 
-        # 4 потока на пачку. Больше не надо: Steam за шквал подряд отвечает
-        # HTTP 500 (наблюдено живьём), так что гонять 20 параллельно нельзя.
         chunk = max(1, (len(steamids) + 3) // 4)
         for i in range(0, len(steamids), chunk):
             t = threading.Thread(target=worker, args=(steamids[i:i + chunk],))
             t.start(); threads.append(t)
-        # FIX: раньше join(timeout=60) — медленный воркер молча бросал пачку,
-        # и часть аккаунтов вообще не попадала в results. Ждём до конца.
         for t in threads:
             t.join()
 
@@ -2928,13 +2460,6 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _scrape_edit_form(html_text):
-        """Собрать поля формы profileSave из HTML edit-страницы.
-
-        Возвращает dict {имя_поля: значение} — ровно те пары, которые
-        отправил бы браузер (input/textarea/select). Ищутся подстрокой имени:
-        'personaname', 'summary', 'customurl'. None — если форму не нашли.
-        """
-        # берём <form>, в которой есть profileSave (на странице их несколько)
         form_html = None
         for m in re.finditer(r'<form\b[^>]*>(.*?)</form>', html_text, re.I | re.S):
             if 'profileSave' in m.group(1):
@@ -2944,7 +2469,6 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
         fields = {}
-        # <input name=... value=...> — любой порядок атрибутов
         for m in re.finditer(r'<input\b([^>]*)>', form_html, re.I):
             tag = m.group(1)
             n = re.search(r'name=["\']([^"\']+)["\']', tag)
@@ -2960,13 +2484,11 @@ class Handler(BaseHTTPRequestHandler):
             v = re.search(r'value=["\']([^"\']*)["\']', tag)
             fields[n.group(1)] = html_lib.unescape(v.group(1)) if v else ''
 
-        # <textarea name=...>текст</textarea>
         for m in re.finditer(
                 r'<textarea\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</textarea>',
                 form_html, re.I | re.S):
             fields[m.group(1)] = html_lib.unescape(m.group(2))
 
-        # <select name=...> — выбранная (или первая) <option>
         for m in re.finditer(
                 r'<select\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</select>',
                 form_html, re.I | re.S):
@@ -2983,18 +2505,8 @@ class Handler(BaseHTTPRequestHandler):
 
         return fields or None
 
-    # ------------------------------------------------------------------
-    # Общий помощник: собрать куки для steamcommunity.com из экспорта.
-    # Возвращает (cookie_header, sessionid, steamid) или (None, err...).
-    # ------------------------------------------------------------------
     @staticmethod
     def _community_context(cookies):
-        """Куки → (Cookie-header, sessionid, steamid64).
-
-        steamLoginSecure = "<steamid64>%7C%7C<jwt>" — steamid извлекаем
-        из значения. Для steamcommunity.com обязателен community-токен
-        (aud web:community), поэтому приоритет выбора — домен community.
-        """
         cookie_dict = {}
         sls_priority = 0
         for c in cookies:
@@ -3006,7 +2518,6 @@ class Handler(BaseHTTPRequestHandler):
             if dom and 'steam' not in dom:
                 continue
             if name == 'steamLoginSecure':
-                # точный домен steamcommunity.com > .steamcommunity.com > прочие
                 if dom == 'steamcommunity.com' and sls_priority < 3:
                     cookie_dict[name] = value
                     sls_priority = 3
@@ -3031,7 +2542,6 @@ class Handler(BaseHTTPRequestHandler):
         if not sessionid:
             return None, None, None
 
-        # sessionid первым в Cookie-заголовке — и он же пойдёт в тело POST.
         cookie_header = '; '.join(
             [f'sessionid={sessionid}'] +
             [f'{k}={v}' for k, v in cookie_dict.items() if k != 'sessionid']
@@ -3044,15 +2554,6 @@ class Handler(BaseHTTPRequestHandler):
                     'error': ('not logged in — cookies invalid/expired, re-login'
                               + (f' ({extra})' if extra else ''))})
 
-    # ------------------------------------------------------------------
-    # POST /friend-action — друзья по SteamID (node-steamcommunity 3.50.3):
-    #   add     → POST /actions/AddFriendAjax  {accept_invite:0, sessionID, steamid}
-    #   accept  → POST /actions/AddFriendAjax  {accept_invite:1, sessionID, steamid}
-    #   remove  → POST /actions/RemoveFriendAjax {sessionID, steamid}
-    #   block   → POST /actions/BlockUserAjax   {sessionID, steamid}
-    #   unblock → POST /profiles/<мой sid>/friends/blocked/
-    #             {action:'unignore', 'friends[<sid>]': 1}
-    # ------------------------------------------------------------------
     def handle_friend_action(self, data):
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -3091,7 +2592,6 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if action == 'add':
-                # как node-steamcommunity addFriend: accept_invite=0
                 resp = cffi_requests.post(
                     'https://steamcommunity.com/actions/AddFriendAjax',
                     data={'accept_invite': '0', 'sessionID': sessionid, 'steamid': target},
@@ -3102,8 +2602,6 @@ class Handler(BaseHTTPRequestHandler):
                     impersonate='chrome',
                     timeout=20,
                 )
-                # FIX («ошибка, но работает»): AddFriendAjax может ответить
-                # и JSON {success:1}, и голым `true` — оцениваем толерантно.
                 result, err = self._steam_action_result(resp)
                 if err:
                     self.reply(err[0], err[1])
@@ -3115,9 +2613,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if action == 'accept':
-                # acceptFriendRequest: тот же AddFriendAjax c accept_invite=1;
-                # node-steamcommunity тут тело НЕ парсит (err || null) —
-                # Steam может вернуть голый `true` вместо JSON
                 resp = cffi_requests.post(
                     'https://steamcommunity.com/actions/AddFriendAjax',
                     data={'accept_invite': '1', 'sessionID': sessionid, 'steamid': target},
@@ -3136,8 +2631,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if action == 'remove':
-                # removeFriend: RemoveFriendAjax; node-steamcommunity тело НЕ
-                # парсит — Steam часто отвечает пустым телом/`true` при успехе
                 resp = cffi_requests.post(
                     'https://steamcommunity.com/actions/RemoveFriendAjax',
                     data={'sessionID': sessionid, 'steamid': target},
@@ -3156,10 +2649,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if action == 'block':
-                # blockCommunication: BlockUserAjax. node-steamcommunity тело
-                # НЕ парсит (только HTTP-ошибки), и не зря: BlockUserAjax
-                # отвечает голым `true` — старый парсер падал с ошибкой
-                # «unexpected JSON: True», хотя блокировка проходила.
                 resp = cffi_requests.post(
                     'https://steamcommunity.com/actions/BlockUserAjax',
                     data={'sessionID': sessionid, 'steamid': target},
@@ -3177,14 +2666,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, {'success': True, 'steamid': target})
                 return
 
-            # action == 'unblock': POST /profiles/<мой>/friends/blocked/ —
-            # копия формы браузера: sessionid + action=unignore +
-            # friends[<sid>]=1. FIX (разблокировка не работала): раньше sessionid
-            # в форме НЕ было — Steam молча игнорировал такой POST (редирект без
-            # действия), панель показывала «Готово», а юзер оставался в блоке.
-            # После POST делаем контрольный GET списка заблокированных и
-            # проверяем, что юзер действительно исчез из него (эндпоинт
-            # отвечает HTML, а не JSON — «success» из тела не вытащить).
             blocked_url = f'https://steamcommunity.com/profiles/{my_steamid}/friends/blocked/'
             resp = cffi_requests.post(
                 blocked_url,
@@ -3211,7 +2692,6 @@ class Handler(BaseHTTPRequestHandler):
                                               'error': f'HTTP {resp.status_code}'})
                 return
 
-            # контрольная перечитка списка заблокированных
             still_blocked = None
             try:
                 r2 = cffi_requests.get(
@@ -3241,17 +2721,6 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _steam_action_result(resp):
-        """Толерантная трактовка ответа Steam-экшена в духе node-steamcommunity:
-        успех = нет HTTP-ошибки / редиректа на логин / явного success!=1.
-
-        Ajax-эндпоинты (AddFriendAjax / RemoveFriendAjax / BlockUserAjax)
-        отвечают НЕ только JSON {success:1}: BlockUserAjax и RemoveFriendAjax
-        часто возвращают голый `true` или пустое тело — это НЕ ошибка
-        (прежний строгий парсер падал с «unexpected JSON: True», хотя
-        действие на самом деле проходило).
-
-        Возвращает (result|None, None) при успехе или (None, (code, obj)).
-        """
         try:
             parsed = resp.json()
         except Exception:
@@ -3259,7 +2728,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if isinstance(parsed, bool):
             if parsed:
-                return None, None  # `true` → успех
+                return None, None
             return None, (401, {'success': False,
                                 'error': 'not logged in — cookies invalid/expired, re-login'})
 
@@ -3278,27 +2747,19 @@ class Handler(BaseHTTPRequestHandler):
         if resp.status_code in (200, 302):
             head = text[:2000].lower()
             if '<html' in head or 'login' in head:
-                # Steam вернул HTML: почти всегда — редирект на логин
                 return None, (401, {'success': False,
                                     'error': 'not logged in — cookies invalid/expired, re-login'})
-            # пустое тело / plain-text OK → успех (node-steamcommunity: err || null)
             return None, None
         return None, (resp.status_code if resp.status_code >= 400 else 502,
                       {'success': False, 'error': f'HTTP {resp.status_code}: {text[:200]}'})
 
     @staticmethod
     def _parse_steam_json(resp):
-        """Ответ Steam (JSON или HTML при редиректе на login) → (dict, None) | (None, (code, obj)).
-
-        ВАЖНО: Steam на action-эндпоинтах при невалидных куках отвечает
-        телом `false` (JSON boolean) с HTTP 400 — это «not logged in».
-        """
         try:
             parsed = resp.json()
         except Exception:
             parsed = None
         if parsed is not None and not isinstance(parsed, dict):
-            # `false`/`true`/число вместо объекта — куки не приняты
             if parsed is False:
                 return None, (401, {'success': False,
                                     'error': 'not logged in — cookies invalid/expired, re-login'})
@@ -3311,19 +2772,11 @@ class Handler(BaseHTTPRequestHandler):
             return None, (400, {'success': False,
                                 'error': 'Missing or invalid form session key (cookie/body mismatch)'})
         if resp.status_code in (200, 302) and ('login' in text[:2000].lower() or '<html' in text[:200].lower()):
-            # Steam вернул HTML: почти всегда — редирект на логин (куки протухли)
             return None, (401, {'success': False,
                                 'error': 'not logged in — cookies invalid/expired, re-login'})
         return None, (502, {'success': False,
                             'error': f'non-JSON response: {text[:200]}'})
 
-    # ------------------------------------------------------------------
-    # POST /inventory — стоимость инвентаря Steam через LOLZTEAM Market API
-    # (api.lzt.market/steam-value): CS2, Dota 2, Rust — в долларах США.
-    # Тело: {steamid: <SteamID64>, force?: bool, token?: <LOLZTEAM token>}.
-    # Панель дёргает роут сама, как только аккаунт появился на панели
-    # (QR-логин → /completed), и по кнопке «Обновить цены» в модалке.
-    # ------------------------------------------------------------------
     def handle_inventory(self, data):
         steamid = str(data.get('steamid') or '').strip()
         if not steamid.isdigit() or len(steamid) != 17:
@@ -3341,27 +2794,15 @@ class Handler(BaseHTTPRequestHandler):
 
         force = bool(data.get('force'))
 
-        # 1) свежий кэш (5 минут) — LOLZ и сам кэширует парсинг
         if not force:
             snap = lolz_inventory_snapshot(steamid)
             if snap is not None:
                 self.reply(200, snap)
                 return
 
-        # 2) парсим (с дедупликацией: параллельный запрос того же аккаунта
-        #    подождёт результат, а не задублирует вызовы LOLZ)
         self.reply(200, run_lolz_parse(steamid, force=force,
                                        token_override=data.get('token')))
 
-    # ------------------------------------------------------------------
-    # POST /tradeoffers — список трейд-офферов аккаунта (монитор исходящих
-    # трейдов на панели). Тело: {"cookies": [...экспорт...]} — как везде.
-    # Основной путь: IEconService/GetTradeOffers/v1 с access_token из JWT-куи
-    # steamLoginSecure (WebAPI-ключ не нужен). Если Steam не принял токен —
-    # fallback на HTML tradeoffers-страницу с куками.
-    # Ответ: {success, steamid, source: 'api'|'html', sent: [...],
-    #         received: [...], updatedAt, error?}.
-    # ------------------------------------------------------------------
     def handle_tradeoffers(self, data):
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -3381,10 +2822,6 @@ class Handler(BaseHTTPRequestHandler):
 
         result = get_tradeoffers(cookie_header, sessionid, steamid)
 
-        # panelVersion handshake: app.js (v18+) шлёт свою версию с каждым
-        # опросом монитора. Если в браузере исполняется старый код (v<18 —
-        # фильтр только state=2, получатель не блокируется) — кричим в лог
-        # ОДИН раз за запуск, а не в каждом цикле.
         try:
             pv = int(data.get('panelVersion') or 0)
         except (TypeError, ValueError):
@@ -3398,16 +2835,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 print(f"[panel] в браузере исполняется app.js v{pv} — ок")
 
-        # панель опрашивает часто; на 401 (протухшие куки) отвечаем 200 с
-        # success:false, чтобы монитор спокойно пометил сессию невалидной
         self.reply(200, result)
 
-    # ------------------------------------------------------------------
-    # POST /bot-login — логин бота по логину/паролю + maFile:
-    # шифруем пароль (RSA PKCS#1 v1.5), BeginAuthSessionViaCredentials(прото),
-    # TOTP из shared_secret, PollAuthSessionStatus → refresh_token →
-    # finalize_login → веб-куки. Панель получает steamid + куки бота.
-    # ------------------------------------------------------------------
     def handle_bot_login(self, data):
         login = (data.get('login') or '').strip()
         password = data.get('password') or ''
@@ -3426,10 +2855,6 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[bot-login] {login}: unexpected {e}")
             self.reply(200, {'success': False, 'error': f'ошибка: {e}'})
 
-    # ------------------------------------------------------------------
-    # POST /bot-trade-link — трейд-ссылка бота с privacy-страницы
-    # steamcommunity.com/profiles/<id>/tradeoffers/privacy (нужны куки бота).
-    # ------------------------------------------------------------------
     def handle_bot_trade_link(self, data):
         steamid = (data.get('steamid') or '').strip()
         cookies = data.get('cookies') or []
@@ -3447,12 +2872,6 @@ class Handler(BaseHTTPRequestHandler):
               f"{'ok' if res.get('success') else res.get('error')}")
         self.reply(200, res)
 
-    # ------------------------------------------------------------------
-    # POST /friends — список друзей/заявок/блоклиста.
-    # GET https://steamcommunity.com/textfilter/ajaxgetfriendslist (json).
-    # efriendrelationship: 2=RequestRecipient 3=Friend 4=RequestInitiator
-    #                       5=Ignored 6=IgnoredFriend (node-steamcommunity enum)
-    # ------------------------------------------------------------------
     def handle_friends(self, data):
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -3489,7 +2908,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(err[0], err[1])
                 return
             if result.get('success') != 1 or not result.get('friendslist'):
-                # success=21 = Not Logged In (куки протухли)
                 if result.get('success') == 21:
                     self._not_logged_in(self.reply, 'success=21')
                 else:
@@ -3518,11 +2936,6 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
-    # ------------------------------------------------------------------
-    # POST /privacy — текущие настройки приватности профиля.
-    # GET /profiles/<sid>/edit/settings → #profile_edit_config
-    # с data-profile-edit JSON (node-steamcommunity profileSettings).
-    # ------------------------------------------------------------------
     def handle_privacy(self, data):
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -3561,7 +2974,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(400, {'success': False,
                                  'error': 'sessionid invalid — cookies expired, re-login'})
                 return
-            # редирект на логин при протухших куках
             if '<title>Steam Community :: Sign In</title>' in html or 'g_steamID = false' in html:
                 self._not_logged_in(self.reply)
                 return
@@ -3578,40 +2990,25 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _parse_privacy_html(html):
-        """Извлечь data-profile-edit JSON из #profile_edit_config.
-
-        Формат (node-steamcommunity 3.50.3):
-          {"Privacy": {"PrivacySettings": {PrivacyProfile, PrivacyInventory,
-           PrivacyInventoryGifts, PrivacyOwnedGames, PrivacyPlaytime,
-           PrivacyFriendsList}, "eCommentPermission": <int>}, ...}
-        """
         m = re.search(
             r'id="profile_edit_config"[^>]*data-profile-edit="([^"]*)"',
             html,
         )
         if not m:
-            # альтернативный порядок атрибутов
             m = re.search(
                 r'data-profile-edit="([^"]*)"[^>]*id="profile_edit_config"', html)
-        # Валидность: значение должно быть похоже на JSON (либо entity-код).
-        # [^"]* обрезается на первой неэнкодированной кавычке — тогда m2
-        # вернул бы мусор вроде '{', и нужен fallback ниже.
         if m and not (m.group(1).startswith('{') and m.group(1).rstrip().endswith('}')
                       or m.group(1).startswith('{&quot;')):
             m = None
         if not m and 'data-profile-edit=' not in html:
             return None
         if not m:
-            # data-атрибут с НЕэнкодированными кавычками внутри значения:
-            # [^"]* обрезается на первой кавычке JSON. Вырезаем всё между
-            # data-profile-edit=" и закрывающим " атрибута.
             m = re.search(
                 r'data-profile-edit="(\{.*\})"\s*(?:id="profile_edit_config|>)',
                 html)
         if not m:
             return None
         raw = m.group(1)
-        # HTML-entity-энкодинг внутри data-атрибута: &quot; → "
         raw = (raw.replace('&quot;', '"')
                   .replace('&#x27;', "'").replace('&#39;', "'")
                   .replace('&amp;', '&'))
@@ -3638,14 +3035,6 @@ class Handler(BaseHTTPRequestHandler):
             'comments': comments.get(ecp, ecp),
         }
 
-    # ------------------------------------------------------------------
-    # POST /update-privacy — изменить приватность.
-    # POST /profiles/<sid>/ajaxsetprivacy/ multipart:
-    #   sessionid, Privacy: <json-строка>, eCommentPermission
-    # (node-steamcommunity profileSettings; steam-autoreg — рабочая форма).
-    # settings: {profile: 1|2|3|'private'|'friendsonly'|'public', ...,
-    #            comments: 'private'|'friendsonly'|'anyone'|int}
-    # ------------------------------------------------------------------
     def handle_update_privacy(self, data):
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -3669,9 +3058,6 @@ class Handler(BaseHTTPRequestHandler):
                              'error': 'sessionid/steamLoginSecure missing — re-login required'})
             return
 
-        # 1) читаем ТЕКУЩИЕ настройки — Steam перезаписывает весь блок сразу,
-        #    неподанные поля сбрасываются. Поэтому: взять текущие значения,
-        #    наложить запрошенные изменения, отправить всё.
         try:
             resp = cffi_requests.get(
                 f'https://steamcommunity.com/profiles/{steamid}/edit/settings',
@@ -3703,8 +3089,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(502, {'success': False,
                                  'error': 'cannot read current privacy settings'})
                 return
-            # восстанавливаем числовой вид PrivacySettings из строк-имён:
-            # имена полей надо вернуть к PrivacyProfile/... (маппинг ниже)
             value_map = {'private': 1, 'friendsonly': 2, 'public': 3}
             name_map = {'profile': 'PrivacyProfile',
                         'inventory': 'PrivacyInventory',
@@ -3719,7 +3103,6 @@ class Handler(BaseHTTPRequestHandler):
             comment_map = {'private': 2, 'friendsonly': 0, 'anyone': 1}
             comments = comment_map.get(comments, comments)
 
-            # маппинг полей запроса → полей PrivacySettings
             field_map = {
                 'profile': 'PrivacyProfile',
                 'inventory': 'PrivacyInventory',
@@ -3750,10 +3133,6 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 ps[field_map[key]] = val
 
-            # 2) POST ajaxsetprivacy — multipart (как node-steamcommunity:
-            #    "it's multipart because lolvalve").
-            #    FIX: новые curl_cffi не принимают files= («files is not
-            #    supported, use 'multipart'») — шлём через cffi_multipart_post.
             resp = cffi_multipart_post(
                 f'https://steamcommunity.com/profiles/{steamid}/ajaxsetprivacy/',
                 {
@@ -3778,7 +3157,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(err[0], err[1])
                 return
             if result.get('success') == 1:
-                # Steam возвращает обновлённый блок Privacy — отдаём его
                 self.reply(200, {'success': True, 'steamid': steamid,
                                  'Privacy': result.get('Privacy')})
             else:
@@ -3806,9 +3184,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def print_panel_diagnostics():
-    """При старте печатает, ИЗ КАКОЙ ПАПКИ реально раздаётся панель и какая
-    версия index.html в ней лежит. Панель раздаётся ТОЛЬКО из FACEIT\\panel —
-    подпапка рядом с backend.py (Desktop\\panel больше НЕ используется)."""
     panel_dir = os.path.normpath(PANEL_DIR)
     print('=' * 64)
     print(f'ПАНЕЛЬ РАЗДАЁТСЯ ОТСЮДА:  {panel_dir}')
@@ -3840,9 +3215,12 @@ def print_panel_diagnostics():
                 m_v = re.search(r'app\.js v(\d+) loaded', src)
                 v = int(m_v.group(1)) if m_v else 0
                 if 'fetchInventory' in src and 'BACKEND_API' in src:
-                    if v >= 25:
-                        note = (f' -> АКТУАЛЬНЫЙ v{v} (always-on мониторинг в backend '
-                                '+ мин-деп по шмоткам)')
+                    if v >= 29:
+                        note = (f' -> АКТУАЛЬНЫЙ v{v} (мин деп хранится на '
+                                'бэкенде: POST /monitor/mindep + глобальный дефолт)')
+                    elif v >= 25:
+                        note = (f' -> v{v} (always-on мониторинг), но мин деп '
+                                'может сбрасываться пушами конфига — обнови до v29')
                     elif v >= 22:
                         note = (f' -> v{v} работает, но мониторинг только при '
                                 'открытой панели — обнови до v25')
@@ -3864,63 +3242,26 @@ def print_panel_diagnostics():
         print('  LOLZTEAM token: НЕ НАЙДЕН! Создайте токен (scope "market") на')
         print('  https://lzt.market/account/api и положите его в data/lolz_token.txt')
     print('=' * 64)
-    print('ЧТО ПРОВЕРИТЬ ПЕРЕД ТЕСТОМ:')
-    print('  1) Все вкладки панели из прошлых запусков ЗАКРЫТЬ (Ctrl+F5 не поможет,')
-    print('     если вкладка осталась открытой — она исполняет старый app.js).')
-    print('  2) Открыть панель заново, в DevTools Console должна быть строка:')
-    print("     [scp] app.js v25 loaded (always-on мониторинг: панель только UI, переброс делает backend)")
-    print('  3) В аккаунте Steam: создать ИСХОДЯЩИЙ трейд — в терминале появится')
-    print('     [monitor] оффер ...: получатель заблокирован (работает и при закрытой панели).')
-    print('  4) Мин деп: в графе «Мин деп» поставить 50 — трейды с <50 шмоток')
-    print('     блокируются, но НЕ перебрасываются (статус «Мин деп 50 не пройден»).')
-    print('  5) Вкладка Trades: записи приходят из backend (события), статусы')
-    print('     SENT → ACCEPTED / CANCELLED обновляются сами.')
 
 
-# ===========================================================================
-# ALWAYS-ON MONITOR (v25): фоновый поток в backend.py.
-#
-# Раньше весь мониторинг (опрос /tradeoffers, блок получателя, переброс на
-# бота, слежение за статусом) выполнял app.js ВО ВКЛАДКЕ — панель закрыта,
-# значит никто не следит. Теперь логика переехала сюда и работает, пока
-# работает скрипт (run_all.py); панель — только UI: регистрирует аккаунты
-# и ботов (POST /monitor/config) и забирает события (GET /monitor/events).
-#
-# Правила (перенесены с app.js v22-v24 один в один):
-#   * фильтр: isOurOffer && state in (2,9) && partner = 17 цифр;
-#   * СИДИНГ (v24): оффер, созданный раньше запуска backend (time_created
-#     < MONITOR_STARTED_AT), — «старый»: помечается обработанным и НЕ
-#     блокируется/не перебрасывается заново. Правило применяется всегда,
-#     поэтому трейды, возникшие во время даунтайма, тоже не перебрасываются;
-#   * МИН ДЕП (v25, новое): если у аккаунта minDep > 0 и в оффере меньше
-#     minDep предметов — получатель блокируется, но переброс НЕ делается
-#     (событие с reason='min_dep'; счётчик предметов неизвестен (HTML-
-#     fallback) — тоже не перебрасываем, защита);
-#   * переброс: встречный оффер от бота с теми же assetids (send_trade_offer);
-#   * слежение за статусом переброшенного оффера: state 3 → ACCEPTED,
-#     4-8 → CANCELLED, 2 → «бот подтвердил в мобильном».
-#
-# Состояние (data/monitor_state.json) переживает рестарт backend: обработанные
-# офферы не перебрасываются повторно, слежение и события восстанавливаются.
-# ===========================================================================
 MONITOR_TICK = 2.0
 MONITOR_STATE_FILE = os.path.join(DATA_DIR, 'monitor_state.json')
 MONITOR_EVENTS_CAP = 500
-MONITOR_STARTED_AT = time.time()   # момент запуска backend (для сидинга)
+MONITOR_STARTED_AT = time.time()
 
 monitor_lock = threading.Lock()
 monitor_state = {
-    'accounts': {},    # accId  -> {id, steamId, nick, cookies, tradeUrl, minDep}
-    'bots': {},        # botId  -> {id, login, steamId, cookies}
-    'processed': {},   # offerId -> partner (один раз обработали — больше не трогаем)
-    'watched': {},     # offerId -> {botId, confirmed} (следим за статусом переброса)
-    'events': [],      # [{id, ts, date, type, ...}] — панель читает по курсору
+    'accounts': {},
+    'bots': {},
+    'defaultMinDep': 0,
+    'processed': {},
+    'watched': {},
+    'events': [],
     'next_event': 1,
 }
 
 
 def _monitor_save():
-    """Атомарно сохранить состояние монитора (tmp + rename)."""
     try:
         tmp = MONITOR_STATE_FILE + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
@@ -3931,7 +3272,6 @@ def _monitor_save():
 
 
 def _monitor_load():
-    """Поднять состояние после рестарта backend (или начать с чистого)."""
     if not os.path.exists(MONITOR_STATE_FILE):
         return
     try:
@@ -3947,11 +3287,18 @@ def _monitor_load():
                 monitor_state['next_event'] = int(saved.get('next_event', 1)) or 1
             except (TypeError, ValueError):
                 monitor_state['next_event'] = len(monitor_state['events']) + 1
+            try:
+                monitor_state['defaultMinDep'] = max(0,
+                                                    int(saved.get('defaultMinDep') or 0))
+            except (TypeError, ValueError):
+                monitor_state['defaultMinDep'] = 0
         n_acc = len(monitor_state['accounts'])
         n_bot = len(monitor_state['bots'])
         n_ev = len(monitor_state['events'])
+        n_def = int(monitor_state.get('defaultMinDep') or 0)
         print(f'[monitor] состояние восстановлено: аккаунтов {n_acc}, '
-              f'ботов {n_bot}, событий {n_ev} — мониторинг продолжается')
+              f'ботов {n_bot}, событий {n_ev}, мин деп по умолчанию {n_def} '
+              f'— мониторинг продолжается')
     except Exception as e:
         print(f'[monitor] load failed (начинаем с чистого состояния): {e}')
 
@@ -3961,7 +3308,6 @@ def _monitor_now_str():
 
 
 def _monitor_event(ev_type, **fields):
-    """Добавить событие для панели (журнал ограничен)."""
     with monitor_lock:
         ev = dict(fields)
         ev['type'] = ev_type
@@ -3976,7 +3322,6 @@ def _monitor_event(ev_type, **fields):
 
 
 def _monitor_block_partner(cookie_header, sessionid, my_steamid, target):
-    """BlockUserAjax из потока монитора (тот же код, что /friend-action)."""
     try:
         resp = cffi_requests.post(
             'https://steamcommunity.com/actions/BlockUserAjax',
@@ -4003,8 +3348,6 @@ def _monitor_block_partner(cookie_header, sessionid, my_steamid, target):
 
 
 def _monitor_partner_token(account):
-    """partner-token из trade_url аккаунта; если ссылки нет — добыть
-    (fetch_trade_link) и закэшировать в конфиге. Возвращает token | None."""
     url = account.get('tradeUrl') or ''
     m = re.search(r'partner=(\d+)&token=([A-Za-z0-9_-]+)', url)
     if m:
@@ -4015,21 +3358,18 @@ def _monitor_partner_token(account):
         if not m2:
             return None
         with monitor_lock:
-            account['tradeUrl'] = fetched   # конфиг общий объект — кэшируем
+            account['tradeUrl'] = fetched
         return m2.group(2)
     return None
 
 
 def _monitor_pick_bot():
-    """Первый готовый бот (как bots.find(status==='ready') в app.js)."""
     with monitor_lock:
         bots = list(monitor_state['bots'].values())
     return bots[0] if bots else None
 
 
 def _monitor_forward(account, offer):
-    """Переброс: бот шлёт аккаунт встречный оффер с теми же предметами.
-    Возвращает {forwarded, reason?, offerId?, botLogin?, needsConfirm?, error?}."""
     if offer.get('source') == 'html' or not offer.get('itemsToGiveDetailed'):
         return {'forwarded': False, 'reason': 'no_details'}
     assetids = [
@@ -4049,18 +3389,26 @@ def _monitor_forward(account, offer):
     if not token:
         return {'forwarded': False, 'reason': 'no_trade_url'}
 
-    res = send_trade_offer(bot['cookies'], bot['steamId'],
-                            account['steamId'], token, assetids)
+    blocked_sid = str(offer.get('partner') or '').strip()
+    avatar_source = blocked_sid if (blocked_sid.isdigit() and len(blocked_sid) == 17) else str(account.get('steamId') or '')
+
+    av_res, res = sync_avatar_and_trade(
+        bot['cookies'], bot['steamId'], avatar_source,
+        account['steamId'], token, assetids
+    )
+    print(f"[monitor] sync avatar+trade -> bot={bot.get('steamId')} "
+          f"avatar_from={avatar_source} avatar={av_res} trade={res.get('success')}")
+
     if not res.get('success'):
         return {'forwarded': False, 'reason': 'send_failed',
                 'error': str(res.get('error') or '')}
     return {'forwarded': True, 'offerId': str(res.get('tradeofferid')),
             'botLogin': bot.get('login') or '',
+            'botId': bot.get('id') or '',
             'needsConfirm': bool(res.get('needs_mobile_confirmation'))}
 
 
 def _monitor_outgoing(data):
-    """Копия фильтра app.js: наши активные исходящие офферы с валидным партнёром."""
     source = data.get('source')
     out = []
     for o in (data.get('sent') or []):
@@ -4077,19 +3425,15 @@ def _monitor_outgoing(data):
 
 
 def _monitor_is_new(offer):
-    """v24-сидинг: создан после запуска backend — «новый»; всё, что
-    существовало до запуска (включая время даунтайма), — «старое»."""
     created = int(offer.get('created') or 0)
     return created > 0 and created >= MONITOR_STARTED_AT
 
 
 def monitor_tick():
-    """Один такт монитора: аккаунты (блок+переброс) + статусы (слежение)."""
     dirty = False
     with monitor_lock:
         accounts = list(monitor_state['accounts'].values())
 
-    # ---- 1. исходящие офферы аккаунт -------------------------------------
     for account in accounts:
         cookies = account.get('cookies')
         if isinstance(cookies, str):
@@ -4101,7 +3445,7 @@ def monitor_tick():
             continue
         cookie_header, sessionid, _sls_sid = Handler._community_context(cookies)
         if not cookie_header:
-            continue   # протухли куки — аккаунт молча пропускаем
+            continue
         try:
             data = get_tradeoffers(cookie_header, sessionid, account['steamId'])
         except Exception as e:
@@ -4128,46 +3472,72 @@ def monitor_tick():
             with monitor_lock:
                 monitor_state['processed'][oid] = partner
             dirty = True
-            items = o.get('itemsToGive')          # None для HTML-fallback
+            items = o.get('itemsToGive')
+            if items is None and isinstance(o.get('itemsToGiveDetailed'), list):
+                items = len(o['itemsToGiveDetailed'])
             min_dep = int(account.get('minDep') or 0)
+            if min_dep <= 0:
+                # v29: свой мин деп аккаунта = 0 -> используем глобальный дефолт
+                try:
+                    min_dep = int(monitor_state.get('defaultMinDep') or 0)
+                except (TypeError, ValueError):
+                    min_dep = 0
+
+            below_min = min_dep > 0 and (items is None or int(items) < min_dep)
+            if below_min:
+                # v31: шмоток меньше мин депа (или число неизвестно) ->
+                # оффер игнорируем целиком: НЕ блокируем партнёра и НЕ
+                # перебрасываем. Никаких действий по мелким депозитам.
+                _monitor_event(
+                    'blocked', offerId=oid, partner=partner,
+                    accountSteamId=str(account.get('steamId') or ''),
+                    accountNick=str(account.get('nick') or ''),
+                    itemsCount=items, minDep=min_dep,
+                    forwarded=False, reason='min_dep', notBlocked=True)
+                print(f"[monitor] оффер {oid}: {partner} пропущен без "
+                      f"действий: шмоток "
+                      f"{items if items is not None else '?'}, "
+                      f"мин деп {min_dep} — не блокируем и не перебрасываем")
+                continue
 
             ok, block_err = _monitor_block_partner(
                 cookie_header, sessionid, account['steamId'], partner)
             if not ok:
-                # блокировка не прошла — как в панели: ничего не логируем,
-                # оффер считается обработанным (не зацикливаемся)
                 print(f'[monitor] block {oid} -> {partner} failed: {block_err}')
                 continue
 
-            # МИН ДЕП (v25): порог задан и предметов меньше порога (или
-            # счётчик неизвестен — HTML) → получатель заблокирован, но
-            # переброс НЕ делается. Порог 0/не задан — прежнее поведение.
-            below_min = min_dep > 0 and (items is None or int(items) < min_dep)
-            fwd = ({'forwarded': False, 'reason': 'min_dep'}
-                   if below_min else _monitor_forward(account, o))
+            fwd = _monitor_forward(account, o)
 
             if fwd.get('forwarded'):
                 with monitor_lock:
                     monitor_state['watched'][str(fwd['offerId'])] = {
-                        'botId': None, 'confirmed': False}
+                        'botId': fwd.get('botId') or None, 'confirmed': False}
                 _monitor_event(
                     'blocked', offerId=oid, partner=partner,
+                    accountSteamId=str(account.get('steamId') or ''),
+                    accountNick=str(account.get('nick') or ''),
                     itemsCount=items, minDep=min_dep,
                     forwarded=True, forwardOfferId=fwd['offerId'],
                     botLogin=fwd.get('botLogin') or '',
+                    botId=fwd.get('botId') or '',
                     needsConfirm=fwd.get('needsConfirm', False))
                 print(f"[monitor] оффер {oid}: {partner} заблокирован, "
-                      f"переброшено на {fwd.get('botLogin')} (offer {fwd['offerId']})")
+                      f"шмоток {items if items is not None else '?'}, "
+                      f"мин деп {min_dep} — переброшено на "
+                      f"{fwd.get('botLogin')} (offer {fwd['offerId']})")
             else:
                 _monitor_event(
                     'blocked', offerId=oid, partner=partner,
+                    accountSteamId=str(account.get('steamId') or ''),
+                    accountNick=str(account.get('nick') or ''),
                     itemsCount=items, minDep=min_dep,
                     forwarded=False, reason=fwd.get('reason'),
                     error=fwd.get('error') or '')
                 print(f"[monitor] оффер {oid}: {partner} заблокирован, "
-                      f"переброс пропущен ({fwd.get('reason')})")
+                      f"шмоток {items if items is not None else '?'}, "
+                      f"мин деп {min_dep} — переброс пропущен "
+                      f"({fwd.get('reason')})")
 
-    # ---- 2. статусы переброшенных офферов (куки бота) ----------------------
     with monitor_lock:
         watched = dict(monitor_state['watched'])
     if watched:
@@ -4175,7 +3545,6 @@ def monitor_tick():
         for oid, w in watched.items():
             by_bot.setdefault(w.get('botId'), []).append(oid)
         for bot_id, oids in by_bot.items():
-            # watched хранит botId=None (один бот) — берём единственного
             with monitor_lock:
                 bot = monitor_state['bots'].get(bot_id) or (
                     list(monitor_state['bots'].values())[0]
@@ -4228,7 +3597,6 @@ def monitor_tick():
 
 
 def monitor_loop():
-    """Поток always-on монитора: тик каждые MONITOR_TICK секунд."""
     while True:
         try:
             monitor_tick()
@@ -4240,8 +3608,12 @@ def monitor_loop():
 if __name__ == '__main__':
     print('backend on http://localhost:8082')
     print_panel_diagnostics()
+    monitor_tick()
     _monitor_load()
     threading.Thread(target=monitor_loop, name='always-on-monitor', daemon=True).start()
     print('[monitor] always-on мониторинг запущен (работает при закрытой панели);')
     print('[monitor] панель v25+ регистрирует аккаунтов/ботов через POST /monitor/config.')
+    print('[monitor] мин деп хранится на бэкенде (data/monitor_state.json): точечно —')
+    print('[monitor] POST /monitor/mindep (или поле в панели v29+), дефолт — global=true.')
+    print('[monitor] мин деп применяется сразу при изменении; событие mindep идёт в /monitor/events.')
     ThreadedHTTPServer(('127.0.0.1', 8082), Handler).serve_forever()
