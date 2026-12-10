@@ -1,4 +1,3 @@
-const AUTH_KEY = 'scp_auth_v1';
 const ACCOUNTS_KEY = 'scp_accounts_v1';
 const BOTS_KEY = 'scp_bots_v1';
 const TRADES_KEY = 'scp_trades_v1';
@@ -6,13 +5,15 @@ const DELETED_KEY = 'scp_deleted_v1';
 const BLOCKED_LOG_KEY = 'scp_blockedlog_v1';
 const WORKER_SESSION_KEY = 'scp_worker_session_v1';
 const WORKER_NOTES_KEY = 'scp_worker_notes_v1';
+const ADMIN_SESSION_KEY = 'scp_admin_session_v1';
 const API_BASE_URL = '/api';
 const BACKEND_API = 'http://localhost:8082';
 
-// SCP Control Panel — app.js v43 (выгрузка бота: ZIP с maFile и логином/
-// паролем прямо из таблицы ботов; цены инвентаря считаются из локальных
-// файлов Skinport-формата в data/prices/). Консоль браузера не
-// используется: все сообщения панели выводятся уведомлениями toast().
+// SCP Control Panel — app.js v44 (несколько администраторов панели:
+// вход через бэкенд, admin/admin — главный админ; выдать/отозвать админку
+// может только главный. Сессия админа живёт на сервере: отзыв доступа
+// срабатывает сразу — при обновлении страницы (F5) или в течение ~15с
+// панель сама выходит на экран входа).
 
 const ICONS = {
   cookie: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11.496 2c.324-.016.558.292.529.615a4 4 0 0 0 4.235 4.368.713.713 0 0 1 .758.757 4 4 0 0 0 4.366 4.237c.323-.03.63.204.614.527a10 10 0 0 1-2.915 6.566A1 1 0 1 1 4.93 4.918 10 10 0 0 1 11.496 2"/><path d="M11 17h.01"/><path d="M12 12h.01"/><path d="M16 16h.01"/><path d="M16 3h.01"/><path d="M21 4h.01"/><path d="M21 8h.01"/><path d="M7 14h.01"/><path d="M9 8h.01"/></svg>',
@@ -26,7 +27,6 @@ const ICONS = {
 };
 
 const PANEL_VERSION = 25;
-const CREDENTIALS = { user: 'admin', pass: 'admin' };
 const PANEL_STARTED_AT = Date.now();
 
 const backend = {
@@ -73,8 +73,39 @@ const _wMinDepLastPush = new Map(); // steamId -> { v, t } — защита от
 
 const $ = id => document.getElementById(id);
 
-function isAdmin() { return sessionStorage.getItem(AUTH_KEY) === '1'; }
-function setAuthed(v) { if (v) sessionStorage.setItem(AUTH_KEY, '1'); else sessionStorage.removeItem(AUTH_KEY); }
+// ── Администраторы панели (v44) ─────────────────────────────────────
+// Сессия админа живёт на сервере (токен из /admin/login): sessionStorage
+// хранит её только для восстановления после F5, а панель регулярно
+// проверяет токен через /admin/me — отзыв доступа главным админом
+// сразу выкидывает из панели.
+let adminSession = null;  // { name, login, role, token }
+
+function getAdminSession() {
+  if (adminSession) return adminSession;
+  try { adminSession = JSON.parse(sessionStorage.getItem(ADMIN_SESSION_KEY) || 'null'); } catch { adminSession = null; }
+  return adminSession;
+}
+function setAdminSession(s) {
+  adminSession = s;
+  if (s) sessionStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify(s));
+  else sessionStorage.removeItem(ADMIN_SESSION_KEY);
+}
+function isAdmin() { return !!getAdminSession(); }
+// главный админ — единственный, кто может выдавать и отзывать админку
+function isMainAdmin() { const s = getAdminSession(); return !!s && s.role === 'main'; }
+
+async function validateAdminSession() {
+  const s = getAdminSession(); if (!s) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/admin/me?token=${encodeURIComponent(s.token)}`);
+    if (res.status === 401) {
+      // доступ отозван (или сессию убила смена пароля) — выходим сразу
+      setAdminSession(null);
+      toast('Доступ отозван администратором', { type: 'error' });
+      logout();
+    }
+  } catch (e) {} // временный сбой сети — проверим в следующий раз
+}
 
 function getWorkerSession() {
   if (workerSession) return workerSession;
@@ -162,6 +193,10 @@ function applyRoleUI() {
   if (homeLabel) homeLabel.textContent = admin ? 'Главная' : 'Steam Главная';
   const adminCard = $('adminActionsCard'); if (adminCard) adminCard.style.display = admin ? '' : 'none';
   const workerCard = $('workerActionsCard'); if (workerCard) workerCard.style.display = admin ? 'none' : '';
+  // v44: управлять администраторами (выдавать/отзывать админку) может
+  // только главный админ — карточка остальным админам не показывается
+  const adminsCard = $('adminsCard');
+  if (adminsCard) adminsCard.style.display = (admin && isMainAdmin()) ? '' : 'none';
 }
 
 function showApp() {
@@ -169,10 +204,12 @@ function showApp() {
   $('app').style.display = 'flex';
   applyRoleUI();
   if (isAdmin()) {
+    validateAdminSession(); // v44: если доступ отозван — сразу на экран входа
     loadData();
     finalizeExpiredPreparing(false); // пока панель была закрыта, трейд-бан мог закончиться
     syncBotUsedStatus(); // v41: боты с принятым обменом — «использованные»
     render(); renderTrades(); renderBots(); refreshWorkers();
+    if (isMainAdmin()) refreshAdmins(); // v44: карточка «Администраторы»
     syncMinDepAndPush(); pushPanelAccounts();
     pushTradesToBackend(); // v34: журнал трейдов на бэкенде — для вкладки «Трейды» работника
   } else {
@@ -196,17 +233,31 @@ async function attemptLogin() {
     const u = ($('loginUser').value || '').trim();
     const p = ($('loginPass').value || '').trim();
     if (!u || !p) { $('loginError').textContent = 'Введите логин и пароль'; return; }
-    if (u.trim().toLowerCase() === CREDENTIALS.user && p === CREDENTIALS.pass) {
-      setWorkerSession(null);
-      setAuthed(true); showApp(); return;
+    $('loginError').textContent = '';
+    // v44: вход идёт через бэкенд — сначала администратор (главный или
+    // выданный), затем работник. Локальной проверки пароля больше нет:
+    // сессия админа живёт на сервере и может быть отозвана в любой момент
+    try {
+      const res = await fetch(`${BACKEND_API}/admin/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login: u, pass: p }) });
+      const data = await res.json().catch(() => null);
+      if (data && data.success) {
+        setWorkerSession(null);
+        setAdminSession({ name: data.name, login: data.login, role: data.role, token: data.token });
+        showApp(); return;
+      }
+      // логин найден, но доступ отозван — таким логином работника быть не может
+      if (data && /отозван/i.test(String(data.error || ''))) {
+        $('loginError').textContent = data.error; return;
+      }
+    } catch (e) {
+      $('loginError').textContent = 'Сервер недоступен — проверьте соединение'; return;
     }
     // не админ — пробуем вход работника (логин/пароль выдаёт админ)
-    $('loginError').textContent = '';
     try {
       const res = await fetch(`${BACKEND_API}/worker/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login: u, pass: p }) });
       const data = await res.json().catch(() => null);
       if (data && data.success) {
-        setAuthed(false);
+        setAdminSession(null);
         setWorkerSession({ name: data.name, login: data.login, token: data.token });
         showApp();
       } else {
@@ -221,7 +272,12 @@ async function attemptLogin() {
 }
 
 function logout() {
-  if (isAdmin()) { setAuthed(false); }
+  if (isAdmin()) {
+    // v44: завершаем серверную сессию админа, а не только локальный флаг
+    const s = getAdminSession();
+    if (s && s.token) fetch(`${BACKEND_API}/admin/logout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token }) }).catch(() => {});
+    setAdminSession(null);
+  }
   else { setWorkerSession(null); stopWorkerLoops(); }
   showLogin();
 }
@@ -380,7 +436,7 @@ function switchPage(page) {
   if (admin) {
     if (page === 'trades') { renderTrades(); refreshWorkers(); /* v36: свежие закрепления для колонки «Работник» */ }
     if (page === 'bots') renderBots();
-    if (page === 'workers') refreshWorkers();
+    if (page === 'workers') { refreshWorkers(); if (isMainAdmin()) refreshAdmins(); } // v44: карточка «Администраторы»
   } else {
     if (page === 'home') renderWorkerHome();
     if (page === 'actions') renderWorkerActions();
@@ -1048,6 +1104,147 @@ async function removeWorker(id) {
     const data = await res.json().catch(() => null);
     if (data && data.success) { await refreshWorkers(); toast('Работник удалён', { type: 'success' }); }
     else toast((data && data.error) || 'Не удалось удалить работника', { type: 'error' });
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
+}
+
+// ── Администраторы панели (v44) — карточка видна только главному ────
+// Выдать панель с правами админа может только главный администратор;
+// выданные админы работают с той же панелью, но админку не раздают.
+// Сам у себя права забирать нельзя: у своей строки нет кнопок — и на
+// сервере это тоже запрещено (главного админа трогать нельзя).
+let admins = [];
+const _revealedAdminPass = new Set();
+
+async function refreshAdmins() {
+  const s = getAdminSession(); if (!s || !s.token) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/admins/list?token=${encodeURIComponent(s.token)}`);
+    if (res.status === 401) { logout(); return; } // сессия умерла — на вход
+    if (res.status === 403) return;                // не главный — карточки нет
+    const data = await res.json().catch(() => null);
+    if (data && data.success && Array.isArray(data.admins)) { admins = data.admins; renderAdmins(); }
+  } catch (e) {}
+}
+
+function adminPassHtml(a) {
+  const p = String(a.pass || '');
+  if (!p) return '<span style="color:#6b5a70">—</span>';
+  const shown = _revealedAdminPass.has(a.id);
+  return `<div style="display:flex;gap:6px;align-items:center">
+    <code class="steamid" id="apass-${a.id}" style="cursor:pointer;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${shown ? 'Скрыть пароль' : 'Показать пароль'}" onclick="toggleAdminPass('${a.id}')">${shown ? escapeHtml(p) : '••••••'}</code>
+    <button class="iconbtn" title="Скопировать пароль" onclick="copyAdminPass('${a.id}')">${ICONS.copy}</button>
+  </div>`;
+}
+function toggleAdminPass(id) {
+  const a = admins.find(x => x.id === id); if (!a || !a.pass) return;
+  const show = !_revealedAdminPass.has(id);
+  if (show) _revealedAdminPass.add(id); else _revealedAdminPass.delete(id);
+  const el = $('apass-' + id); if (!el) return;
+  el.textContent = show ? String(a.pass) : '••••••';
+  el.title = show ? 'Скрыть пароль' : 'Показать пароль';
+}
+function copyAdminPass(id) {
+  const a = admins.find(x => x.id === id); if (!a || !a.pass) { toast('Пароль не задан', { type: 'warning' }); return; }
+  navigator.clipboard?.writeText(String(a.pass)).then(() => toast('Скопировано', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' }));
+}
+
+function renderAdmins() {
+  const body = $('adminRows'); if (!body) return;
+  const me = getAdminSession() || {};
+  body.innerHTML = admins.map((a, i) => {
+    const isMe = String(a.login) === String(me.login);
+    const roleBadge = a.role === 'main'
+        ? ' <span style="font-size:10px;color:#e8c074" title="Единственный, кто может выдавать и отзывать админку">главный</span>' : '';
+    const meBadge = isMe ? ' <span style="font-size:10px;color:#7ee0a3" title="Ваш аккаунт">— это вы</span>' : '';
+    let acc;
+    if (a.role === 'main') {
+      acc = '<span style="color:#9fe8b4" title="Главного админа нельзя отключить">всегда выдан</span>';
+    } else if (isMe) {
+      acc = a.enabled ? '<span style="color:#9fe8b4">Выдан</span>' : '<span style="color:#e07a7a">Отозван</span>';
+    } else {
+      acc = a.enabled
+          ? `<button class="btn" style="padding:5px 10px;font-size:11px;background:#1d3a2a;color:#9fe8b4" title="Отозвать доступ администратора — панель закроется при обновлении страницы" onclick="toggleAdminAccess('${a.id}')">Выдан</button>`
+          : `<button class="btn" style="padding:5px 10px;font-size:11px" title="Выдать доступ администратора к панели" onclick="toggleAdminAccess('${a.id}')">Выдать доступ</button>`;
+    }
+    // у своей строки и у главного админа кнопок нет: забрать права сам
+    // у себя нельзя, а главного отключить нельзя в принципе
+    const actions = (a.role === 'main' || isMe)
+        ? '<span style="color:#6b5a70;font-size:11px">—</span>'
+        : `<div class="actions"><button class="iconbtn" title="Сменить пароль администратора" onclick="changeAdminPass('${a.id}')">${ICONS.key}</button><button class="iconbtn danger" title="Удалить администратора" onclick="removeAdmin('${a.id}')">${ICONS.trash}</button></div>`;
+    return `<tr>
+      <td style="color:#858ba3">${i+1}</td>
+      <td><strong>${escapeHtml(a.name || '—')}</strong>${roleBadge}${meBadge}</td>
+      <td title="Логин для входа в панель">${escapeHtml(a.login || '—')}</td>
+      <td title="Пароль для входа в панель">${adminPassHtml(a)}</td>
+      <td>${acc}</td>
+      <td>${escapeHtml(a.added || '—')}</td>
+      <td>${actions}</td>
+    </tr>`;
+  }).join('');
+  const c = $('adminCount');
+  if (c) { c.textContent = `Админов: ${admins.length}`; c.style.display = ''; }
+}
+
+async function addAdmin() {
+  const name = ($('adminName').value || '').trim();
+  const login = ($('adminLogin').value || '').trim();
+  const pass = ($('adminPass').value || '').trim();
+  if (!name) { toast('Укажите имя админа', { type: 'warning' }); return; }
+  const s = getAdminSession(); if (!s || !s.token) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/admins/add`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, name, login, pass }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      const a = data.admin || {};
+      if (data.generated) toast(`Пароль: ${a.pass || ''} — передайте новому админу`, { type: 'success', title: 'Админ добавлен', ms: 10000 });
+      else toast('Админ добавлен. Выдайте доступ в таблице', { type: 'success' });
+      $('adminName').value = ''; $('adminLogin').value = ''; $('adminPass').value = '';
+      await refreshAdmins();
+    } else {
+      toast((data && data.error) || 'Не удалось добавить админа', { type: 'error' });
+    }
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
+}
+
+async function adminUpdate(id, patch) {
+  const s = getAdminSession(); if (!s || !s.token) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/admins/update`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ token: s.token, id }, patch)) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) {
+      if (patch.pass !== undefined) {
+        if (data.generated) toast(`Новый пароль: ${data.pass || ''}`, { type: 'success', title: 'Пароль изменён', ms: 10000 });
+        else toast('Пароль обновлён — админу следует войти заново', { type: 'success' });
+      }
+      if (patch.enabled !== undefined) toast(patch.enabled ? 'Доступ выдан' : 'Доступ отозван', { type: patch.enabled ? 'success' : 'info' });
+      await refreshAdmins();
+    } else {
+      toast((data && data.error) || 'Не удалось изменить админа', { type: 'error' });
+    }
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
+}
+
+function changeAdminPass(id) {
+  const a = admins.find(x => x.id === id); if (!a) return;
+  const p = prompt(`Новый пароль для админа «${a.name || ''}» (пусто — сгенерировать автоматически):`, '');
+  if (p === null) return;
+  adminUpdate(id, { pass: p.trim() });
+}
+
+function toggleAdminAccess(id) {
+  const a = admins.find(x => x.id === id); if (!a) return;
+  adminUpdate(id, { enabled: !a.enabled });
+}
+
+async function removeAdmin(id) {
+  const a = admins.find(x => x.id === id); if (!a) return;
+  if (!confirm(`Удалить админа «${a.name || ''}»? Его панель закроется при обновлении страницы.`)) return;
+  const s = getAdminSession(); if (!s || !s.token) return;
+  try {
+    const res = await fetch(`${BACKEND_API}/admins/remove`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, id }) });
+    const data = await res.json().catch(() => null);
+    if (data && data.success) { await refreshAdmins(); toast('Админ удалён', { type: 'success' }); }
+    else toast((data && data.error) || 'Не удалось удалить админа', { type: 'error' });
   } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
 }
 
@@ -2293,5 +2490,8 @@ logout = function() {
   _origLogout();
 };
 setInterval(() => { if (isAdmin()) { syncTradeMonitors(); syncMinDepAndPush(); } }, 60000);
+// v44: пока панель открыта — каждые 15 секунд проверяем сессию админа:
+// отзыв доступа выкинет из панели сам, без обновления страницы
+setInterval(() => { if (isAdmin()) validateAdminSession(); }, 15000);
 // v41: отсчёт подготовки ботов (трейд-бан после смены ника)
 setInterval(() => { if (isAdmin()) preparingTick(); }, 1000);
