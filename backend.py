@@ -9,12 +9,32 @@ import time
 import secrets
 import base64
 import re
+import io
+import zipfile
 import hmac
 import hashlib
 import html as html_lib
 import requests
 from curl_cffi import requests as cffi_requests
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# ── Журналирование ─────────────────────────────────────────────────────
+# По умолчанию в консоль выводятся только ошибки и ключевые события.
+# Полный отладочный вывод (шаги логина ботов, ответы Steam, состояние
+# монитора, HTTP-запросы) включается переменной окружения SCP_VERBOSE=1.
+VERBOSE = os.environ.get('SCP_VERBOSE', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def dbg(*args):
+    """Отладочное сообщение — только при SCP_VERBOSE=1."""
+    if VERBOSE:
+        print(*args)
+
+
+def log_err(*args):
+    """Важное сообщение (ошибка или ключевое событие) — выводится всегда."""
+    print(*args, flush=True)
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PANEL_DIR = os.path.join(BASE_DIR, 'panel')
@@ -144,7 +164,7 @@ def fetch_trade_link(cookies, steamid):
             return None
         return f'https://steamcommunity.com/tradeoffer/new/?partner={m.group(1)}&token={m.group(2)}'
     except Exception as e:
-        print(f'[trade-link] {steamid} failed: {e}')
+        log_err(f'[trade-link] {steamid} failed: {e}')
         return None
 
 
@@ -186,8 +206,8 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
 
         jar_sid = next((c.value for c in s.cookies if c.name == 'sessionid'), None)
         if jar_sid != sessionid:
-            print(f'[send-trade] sessionid mismatch: '
-                  f'form={sessionid[:8]}… jar={str(jar_sid)[:8]}…')
+            dbg(f'[send-trade] sessionid mismatch: '
+                f'form={sessionid[:8]}… jar={str(jar_sid)[:8]}…')
 
         them_assets = []
         for a in assetids:
@@ -224,9 +244,9 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
             'tradeofferid_countered': '',
         }
 
-        print(f'[send-trade] POST partner={partner_steamid} '
-              f'token={(partner_token or "")[:6]}… give=0 recv={len(them_assets)} '
-              f'sessionid={sessionid[:8]}…')
+        dbg(f'[send-trade] POST partner={partner_steamid} '
+            f'token={(partner_token or "")[:6]}… give=0 recv={len(them_assets)} '
+            f'sessionid={sessionid[:8]}…')
 
         r = s.post(
             SEND_TRADE_URL,
@@ -243,7 +263,7 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
         )
 
         body_text = r.text or ''
-        print(f'[send-trade] HTTP {r.status_code} body={body_text[:400]}')
+        dbg(f'[send-trade] HTTP {r.status_code} body={body_text[:400]}')
 
         try:
             j = r.json()
@@ -269,7 +289,7 @@ def send_trade_offer(bot_cookies, bot_steamid, partner_steamid, partner_token, a
             'needs_email_confirmation': bool(j.get('needs_email_confirmation')),
         }
     except Exception as e:
-        print(f'[send-trade] failed: {e}')
+        log_err(f'[send-trade] failed: {e}')
         return {'success': False, 'error': str(e)}
 
 
@@ -434,11 +454,11 @@ def finalize_login(refresh_token, steamid):
 
         out = [_parse_cookie_string(c) for c in cookie_strings]
 
-        print(f"[finalize] Got {len(out)} cookies via Python (READ/WRITE access)")
+        dbg(f"[finalize] получено кук: {len(out)}")
         return {'sessionid': sessionid, 'cookies': out, 'steamid': steamid}
 
     except Exception as e:
-        print(f"[finalize] failed: {e}")
+        log_err(f"[finalize] failed: {e}")
         return {'sessionid': sessionid, 'cookies': [], 'steamid': steamid}
 
 
@@ -589,7 +609,7 @@ def bot_login_by_credentials(login, password, mafile_content):
             'в maFile нет shared_secret — это не maFile Steam Guard '
             '(нужен файл SDA/SteamDesktopAuthenticator с "shared_secret")')
 
-    print(f"[bot-login] {login}: шаг 1/6 — запрос RSA-ключа…")
+    dbg(f"[bot-login] {login}: шаг 1/6 — запрос RSA-ключа…")
     r = requests.get(GET_RSA_URL, params={'account_name': login},
                      headers={'User-Agent': _BOT_UA}, timeout=15)
     rsa = r.json().get('response', {})
@@ -598,8 +618,8 @@ def bot_login_by_credentials(login, password, mafile_content):
     if not mod or not exp or not ts:
         raise BotLoginError('Steam не вернул RSA-ключ (проверьте логин)')
     n, e, ts = int(mod, 16), int(exp, 16), int(ts)
-    print(f"[bot-login] {login}: шаг 1/6 — RSA-ключ получен "
-          f"({n.bit_length()} бит)")
+    dbg(f"[bot-login] {login}: шаг 1/6 — RSA-ключ получен "
+        f"({n.bit_length()} бит)")
 
     from cryptography.hazmat.primitives.asymmetric import padding as apad
     from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
@@ -607,14 +627,14 @@ def bot_login_by_credentials(login, password, mafile_content):
     pub = _rsa.RSAPublicNumbers(e, n).public_key()
     encrypted_password = base64.b64encode(
         pub.encrypt(password.encode(), apad.PKCS1v15())).decode()
-    print(f"[bot-login] {login}: шаг 2/6 — пароль зашифрован PKCS#1 v1.5")
+    dbg(f"[bot-login] {login}: шаг 2/6 — пароль зашифрован PKCS#1 v1.5")
 
     device = _pbs(1, _BOT_UA) + _pbi(2, 2)
     msg = (_pbs(2, login) + _pbs(3, encrypted_password)
            + _pbi(4, ts) + _pbi(5, 1) + _pbi(7, 1)
            + _pbs(8, 'Community')
            + _pbf(9, 2, _varint(len(device)) + device))
-    print(f"[bot-login] {login}: шаг 3/6 — BeginAuthSessionViaCredentials…")
+    dbg(f"[bot-login] {login}: шаг 3/6 — BeginAuthSessionViaCredentials…")
     r = requests.post(
         BEGIN_URL,
         data={'input_protobuf_encoded': base64.b64encode(msg).decode()},
@@ -626,8 +646,8 @@ def bot_login_by_credentials(login, password, mafile_content):
         eresult = int(r.headers.get('x-eresult', '0'))
     except (TypeError, ValueError):
         eresult = 0
-    print(f"[bot-login] {login}: шаг 3/6 — eresult={eresult} "
-          f"(тело {len(r.content)} байт)")
+    dbg(f"[bot-login] {login}: шаг 3/6 — eresult={eresult} "
+        f"(тело {len(r.content)} байт)")
     if eresult and eresult != 1:
         raise BotLoginError(
             _ERESULT_NAMES.get(eresult) or f'Steam отклонил логин (EResult {eresult})',
@@ -649,13 +669,13 @@ def bot_login_by_credentials(login, password, mafile_content):
                     confirm_types.append(v2)
     if not client_id or request_id is None:
         raise BotLoginError('Steam не вернул client_id (неожиданный ответ)')
-    print(f"[bot-login] {login}: шаг 3/6 — ок: client_id={client_id} "
-          f"steamid={steamid} confirm_types={confirm_types}")
+    dbg(f"[bot-login] {login}: шаг 3/6 — ок: client_id={client_id} "
+        f"steamid={steamid} confirm_types={confirm_types}")
 
     if 3 in confirm_types:
         code = generate_steam_totp(shared_secret)
-        print(f"[bot-login] {login}: шаг 4/6 — TOTP сгенерирован, "
-              f"отправляем Steam Guard код…")
+        dbg(f"[bot-login] {login}: шаг 4/6 — TOTP сгенерирован, "
+            f"отправляем Steam Guard код…")
         fixed64 = int(steamid or 0).to_bytes(8, 'little')
         upd = (_pbi(1, int(client_id)) + _pbf(2, 1, fixed64)
                + _pbs(3, code) + _pbi(4, 3))
@@ -670,7 +690,7 @@ def bot_login_by_credentials(login, password, mafile_content):
             ures = int(ru.headers.get('x-eresult', '0'))
         except (TypeError, ValueError):
             ures = 0
-        print(f"[bot-login] {login}: шаг 4/6 — eresult={ures}")
+        dbg(f"[bot-login] {login}: шаг 4/6 — eresult={ures}")
         if ures and ures != 1:
             raise BotLoginError(
                 _ERESULT_NAMES.get(ures) or f'Код Steam Guard отклонён (EResult {ures})',
@@ -684,10 +704,10 @@ def bot_login_by_credentials(login, password, mafile_content):
             'Steam требует подтверждение в приложении (DeviceConfirmation) — '
             'логин бота без этого невозможен')
     else:
-        print(f"[bot-login] {login}: шаг 4/6 — Steam Guard не требуется "
-              f"(confirm_types={confirm_types})")
+        dbg(f"[bot-login] {login}: шаг 4/6 — Steam Guard не требуется "
+            f"(confirm_types={confirm_types})")
 
-    print(f"[bot-login] {login}: шаг 5/6 — ждём refresh_token (до 20 c)…")
+    dbg(f"[bot-login] {login}: шаг 5/6 — ждём refresh_token (до 20 c)…")
     refresh_token = None
     poll_steamid = None
     for attempt in range(10):
@@ -711,18 +731,18 @@ def bot_login_by_credentials(login, password, mafile_content):
         raise BotLoginError(
             'Steam не выдал refresh_token за 20 секунд — попробуйте ещё раз')
     steamid = str(poll_steamid or steamid or '')
-    print(f"[bot-login] {login}: шаг 5/6 — refresh_token получен, "
-          f"steamid={steamid}")
+    dbg(f"[bot-login] {login}: шаг 5/6 — refresh_token получен, "
+        f"steamid={steamid}")
 
-    print(f"[bot-login] {login}: шаг 6/6 — finalizelogin → веб-куки…")
+    dbg(f"[bot-login] {login}: шаг 6/6 — finalizelogin → веб-куки…")
     fin = finalize_login(refresh_token, steamid)
     real_cookies = fin.get('cookies', [])
     if not real_cookies:
         raise BotLoginError('finalizelogin не дал кук — попробуйте ещё раз')
     prof = fetch_profile(steamid, real_cookies)
     export_cookies = prepare_cookies_for_export(real_cookies)
-    print(f"[bot-login] {login}: steamid={steamid} "
-          f"nick={prof.get('nick')!r} cookies={len(export_cookies)}")
+    dbg(f"[bot-login] {login}: steamid={steamid} "
+        f"nick={prof.get('nick')!r} cookies={len(export_cookies)}")
     return {
         'steamid': steamid,
         'nick': prof.get('nick', ''),
@@ -1030,12 +1050,12 @@ def load_prices_for_app(app_id):
         try:
             prices = _load_price_file(path, chain)
         except Exception as e:
-            print(f'[prices] не удалось прочитать {fname}: {e}')
+            log_err(f'[prices] не удалось прочитать {fname}: {e}')
             price_files_cache.pop(app_id, None)
             return {}
         price_files_cache[app_id] = {'key': key, 'prices': prices}
-        print(f"[prices] {fname}: {len(prices)} предметов (app {app_id}, "
-              f"цена по цепочке {' -> '.join(chain)})")
+        dbg(f"[prices] {fname}: {len(prices)} предметов (app {app_id}, "
+            f"цена по цепочке {' -> '.join(chain)})")
         return prices
 
 
@@ -1397,11 +1417,11 @@ def prewarm_inventory(steamid):
         result = run_inventory_parse(str(steamid))
         if result.get('success'):
             total = result.get('total', {}).get('value', 0)
-            print(f"[inv] prewarmed steamid={steamid} total=${total}")
+            dbg(f"[inv] prewarmed steamid={steamid} total=${total}")
         else:
-            print(f"[inv] prewarm steamid={steamid}: {result.get('error')}")
+            dbg(f"[inv] prewarm steamid={steamid}: {result.get('error')}")
     except Exception as e:
-        print(f"[inv] prewarm failed: {e}")
+        dbg(f"[inv] prewarm failed: {e}")
 
 
 STEAMID64_OFFSET = 76561197960265728
@@ -1578,8 +1598,8 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
                     prev = tradeoffers_cache.get(key)
                 if prev:
                     prev['ts'] = time.time() + 3
-                    print(f'[tradeoffers] {steamid} HTTP 429 — отдаю кэш, '
-                          f'бэк-офф 3с')
+                    dbg(f'[tradeoffers] {steamid} HTTP 429 — отдаю кэш, '
+                        f'бэк-офф 3с')
                     return prev['result']
                 api_error = 'steam rate limited (429) — retry later'
             else:
@@ -1637,10 +1657,10 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
         state_counts[o.get('state')] = state_counts.get(o.get('state'), 0) + 1
     states_str = ','.join(f"{k}:{v}" for k, v in
                           sorted(state_counts.items(), key=lambda kv: -kv[1])) or '-'
-    print(f"[tradeoffers] {steamid} source={source} "
-          f"sent={len(sent)} (active={active_sent}, confirm={confirm_sent}, "
-          f"states={states_str}) received={len(received)}"
-          + (f" error={api_error}" if api_error else ''))
+    dbg(f"[tradeoffers] {steamid} source={source} "
+        f"sent={len(sent)} (active={active_sent}, confirm={confirm_sent}, "
+        f"states={states_str}) received={len(received)}"
+        + (f" error={api_error}" if api_error else ''))
 
     with tradeoffers_lock:
         tradeoffers_cache[key] = {'ts': now, 'result': result}
@@ -1701,12 +1721,12 @@ def poll_qr(client_id, request_id):
                 }
                 with open(CREDS_FILE, 'a', encoding='utf-8') as f:
                     f.write(json.dumps(last_cred, ensure_ascii=False) + '\n')
-                print(f"[qr] success steamid={sid} nick={prof.get('nick')} cookies={len(export_cookies)}")
+                log_err(f"[qr] выполнен вход: {prof.get('nick') or sid} ({sid})")
                 threading.Thread(target=prewarm_inventory,
                                  args=(str(sid),), daemon=True).start()
                 return
         except Exception as e:
-            print(f"[qr] poll error: {e}")
+            dbg(f"[qr] poll error: {e}")
 
 
 def cffi_multipart_post(url, fields, headers, impersonate='chrome', timeout=20):
@@ -1891,7 +1911,7 @@ def _trades_save():
             json.dump(trades_journal, f, ensure_ascii=False)
         os.replace(tmp, TRADES_FILE)
     except Exception as e:
-        print(f'[trades-journal] save failed: {e}')
+        log_err(f'[trades-journal] save failed: {e}')
 
 
 def _trades_load():
@@ -1905,10 +1925,10 @@ def _trades_load():
             clean = [t for t in (_trade_normalize(x) for x in items) if t]
             with trades_lock:
                 trades_journal['trades'] = clean[-TRADES_MAX:]
-        print(f'[trades-journal] загружено трейдов: '
-              f'{len(trades_journal["trades"])}')
+        dbg(f'[trades-journal] загружено трейдов: '
+            f'{len(trades_journal["trades"])}')
     except Exception as e:
-        print(f'[trades-journal] load failed: {e}')
+        log_err(f'[trades-journal] load failed: {e}')
 
 _WORKER_PASS_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'
 
@@ -1925,7 +1945,7 @@ def _workers_save():
             json.dump(workers_state, f, ensure_ascii=False)
         os.replace(tmp, WORKERS_FILE)
     except Exception as e:
-        print(f'[workers] save failed: {e}')
+        log_err(f'[workers] save failed: {e}')
 
 
 def _workers_load():
@@ -1953,10 +1973,10 @@ def _workers_load():
                     w['pinned'] = [str(s) for s in w['pinned']]
                     clean.append(w)
                 workers_state['workers'] = clean
-        print(f'[workers] загружено работников: '
-              f'{len(workers_state["workers"])}')
+        dbg(f'[workers] загружено работников: '
+            f'{len(workers_state["workers"])}')
     except Exception as e:
-        print(f'[workers] load failed: {e}')
+        log_err(f'[workers] load failed: {e}')
 
 
 def _panel_accounts_save():
@@ -1966,7 +1986,7 @@ def _panel_accounts_save():
             json.dump(panel_accounts, f, ensure_ascii=False)
         os.replace(tmp, PANEL_ACCOUNTS_FILE)
     except Exception as e:
-        print(f'[panel-accounts] save failed: {e}')
+        log_err(f'[panel-accounts] save failed: {e}')
 
 
 def _panel_accounts_load():
@@ -1979,10 +1999,10 @@ def _panel_accounts_load():
             with panel_accounts_lock:
                 panel_accounts.clear()
                 panel_accounts.update(saved)
-        print(f'[panel-accounts] загружено аккаунтов: '
-              f'{len(panel_accounts)}')
+        dbg(f'[panel-accounts] загружено аккаунтов: '
+            f'{len(panel_accounts)}')
     except Exception as e:
-        print(f'[panel-accounts] load failed: {e}')
+        log_err(f'[panel-accounts] load failed: {e}')
 
 
 def _worker_by_token(token):
@@ -2018,7 +2038,7 @@ def _latest_creds_by_steamid():
                     if sid not in idx or ts >= idx[sid].get('timestamp', 0):
                         idx[sid] = rec
     except Exception as e:
-        print(f'[workers] creds read failed: {e}')
+        log_err(f'[creds] read failed: {e}')
     return idx
 
 
@@ -2127,8 +2147,8 @@ class Handler(BaseHTTPRequestHandler):
                 bot_cookies, bot_steamid, avatar_source,
                 partner_steamid, partner_token, assetids
             )
-            print(f'[send-trade] sync done: avatar_source={avatar_source} '
-                  f'target={bot_steamid} avatar={avatar_result} trade={res.get("success")}')
+            dbg(f'[send-trade] sync done: avatar_source={avatar_source} '
+                f'target={bot_steamid} avatar={avatar_result} trade={res.get("success")}')
             if avatar_result.get('success') and avatar_result.get('avatar'):
                 res['botAvatar'] = avatar_result['avatar']
             self.reply(200 if res.get('success') else 400, res)
@@ -2193,8 +2213,8 @@ class Handler(BaseHTTPRequestHandler):
             who = login or '?'
             if out.get('success'):
                 who = f"{out.get('name')} ({out.get('login')})"
-            print(f'[workers] вход {who}: '
-                  f'{"ок" if out.get("success") else out.get("error")}')
+            dbg(f'[workers] вход {who}: '
+                f'{"ок" if out.get("success") else out.get("error")}')
             self.reply(200, out)
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
@@ -2266,8 +2286,8 @@ class Handler(BaseHTTPRequestHandler):
                                steamId=out.get('steamId'),
                                nick=out.get('nick') or '',
                                minDep=min_dep)
-                print(f'[monitor] мин деп через работника {who}: '
-                      f'{out.get("nick") or steamid} -> {min_dep}')
+                dbg(f'[monitor] мин деп через работника {who}: '
+                    f'{out.get("nick") or steamid} -> {min_dep}')
             self.reply(200 if out.get('success') else 404, out)
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
@@ -2308,8 +2328,8 @@ class Handler(BaseHTTPRequestHandler):
                 reg['ts'] = time.time()
                 _panel_accounts_save()
                 out_nick, out_avatar = reg.get('nick'), reg.get('avatar')
-            print(f'[workers] {who} обновил профиль в mBrowser: '
-                  f'{out_nick or steamid} (реестр панели)')
+            dbg(f'[workers] {who} обновил профиль в mBrowser: '
+                f'{out_nick or steamid} (реестр панели)')
             self.reply(200, {'success': True, 'steamId': steamid,
                              'nick': out_nick, 'avatar': out_avatar})
         except Exception as e:
@@ -2360,7 +2380,7 @@ class Handler(BaseHTTPRequestHandler):
                 worker.setdefault('pinned', []).append(steamid)
                 _workers_save()
                 who = worker.get('name')
-            print(f'[workers] {who}: закрепил {steamid}')
+            dbg(f'[workers] {who}: закрепил {steamid}')
             self.reply(200, {'success': True,
                              'message': 'Аккаунт закреплён за вами'})
         except Exception as e:
@@ -2388,7 +2408,7 @@ class Handler(BaseHTTPRequestHandler):
                 pinned.remove(steamid)
                 _workers_save()
                 who = worker.get('name')
-            print(f'[workers] {who}: открепил {steamid}')
+            dbg(f'[workers] {who}: открепил {steamid}')
             self.reply(200, {'success': True,
                              'message': 'Аккаунт откреплён'})
         except Exception as e:
@@ -2436,7 +2456,7 @@ class Handler(BaseHTTPRequestHandler):
             with trades_lock:
                 trades_journal['trades'] = clean
                 _trades_save()
-            print(f'[trades-journal] сохранено трейдов: {len(clean)}')
+            dbg(f'[trades-journal] сохранено трейдов: {len(clean)}')
             self.reply(200, {'success': True, 'count': len(clean)})
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
@@ -2479,8 +2499,8 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 workers_state['workers'].append(worker)
                 _workers_save()
-            print(f'[workers] добавлен {name} (логин {login}, '
-                  f'доступ не выдан)')
+            dbg(f'[workers] добавлен {name} (логин {login}, '
+                f'доступ не выдан)')
             self.reply(200, {'success': True, 'generated': generated,
                              'worker': {'id': worker['id'], 'name': name,
                                         'login': login, 'pass': password,
@@ -2535,7 +2555,7 @@ class Handler(BaseHTTPRequestHandler):
                 _workers_save()
                 who = worker.get('name')
                 n_pin = len(worker.get('pinned') or [])
-            print(f'[workers] удалён {who} (закреплений снято: {n_pin})')
+            dbg(f'[workers] удалён {who} (закреплений снято: {n_pin})')
             self.reply(200, {'success': True})
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
@@ -2695,6 +2715,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_monitor_mindep(data)
         elif path_only == '/bot-login':
             self.handle_bot_login(data)
+        elif path_only == '/bot/export':
+            self.handle_bot_export(data)
         elif path_only == '/bot-trade-link':
             self.handle_bot_trade_link(data)
         elif path_only == '/trade-link':
@@ -2848,9 +2870,9 @@ class Handler(BaseHTTPRequestHandler):
                                    minDep=min_dep)
             who = ('глобальный дефолт' if is_global
                    else out.get('nick') or out.get('steamId') or '?')
-            print(f'[monitor] мин деп через API: {who} -> '
-                  f'{out.get("minDep", 0)}'
-                  + ('' if ok else f' ({out.get("error")})'))
+            dbg(f'[monitor] мин деп через API: {who} -> '
+                f'{out.get("minDep", 0)}'
+                + ('' if ok else f' ({out.get("error")})'))
             self.reply(200 if ok else 404, out)
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
@@ -3875,7 +3897,7 @@ class Handler(BaseHTTPRequestHandler):
                       f"(старый фильтр state=2 — получатель НЕ блокируется). "
                       f"ЗАКРОЙ вкладку и открой панель заново (нужен app.js v18+)")
             else:
-                print(f"[panel] в браузере исполняется app.js v{pv} — ок")
+                dbg(f"[panel] в браузере исполняется app.js v{pv} — ок")
 
         self.reply(200, result)
 
@@ -3891,11 +3913,67 @@ class Handler(BaseHTTPRequestHandler):
             res = bot_login_by_credentials(login, password, mafile_content)
             self.reply(200, {'success': True, **res})
         except BotLoginError as e:
-            print(f"[bot-login] {login}: {e}")
+            log_err(f"[bot-login] {login}: {e}")
             self.reply(200, {'success': False, 'error': str(e)})
         except Exception as e:
-            print(f"[bot-login] {login}: unexpected {e}")
+            log_err(f"[bot-login] {login}: unexpected {e}")
             self.reply(200, {'success': False, 'error': f'ошибка: {e}'})
+
+    def handle_bot_export(self, data):
+        # v43: выгрузка бота из таблицы — ZIP-архив с maFile и файлом
+        # логина/пароля. Данные приходят из панели (localStorage админа):
+        # бэкенд собирает архив и отдаёт его как вложение application/zip.
+        login = str(data.get('login') or '').strip()
+        password = str(data.get('password') or '')
+        mafile_content = data.get('maFile') or None
+        steamid = str(data.get('steamId') or '').strip()
+        if not login or not password:
+            self.reply(400, {'success': False,
+                             'error': 'login и password обязательны'})
+            return
+        # безопасное имя файла из логина (для .maFile, txt и самого архива)
+        safe_login = re.sub(r'[^A-Za-z0-9_.-]+', '_', login).strip('._') \
+            or 'bot'
+        # maFile нормализуем: валидный JSON красиво форматируем,
+        # иначе кладём как есть
+        mafile_text = None
+        if mafile_content:
+            try:
+                mafile_text = json.dumps(json.loads(mafile_content),
+                                         ensure_ascii=False, indent=2)
+            except Exception:
+                mafile_text = str(mafile_content)
+        creds = [f'Логин: {login}', f'Пароль: {password}']
+        if steamid:
+            creds.append(f'SteamID: {steamid}')
+        creds_text = '\n'.join(creds) + '\n'
+        try:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+                if mafile_text is not None:
+                    zf.writestr(f'{safe_login}.maFile',
+                                mafile_text.encode('utf-8'))
+                zf.writestr(f'{safe_login} (логин и пароль).txt',
+                            creds_text.encode('utf-8'))
+            body = buf.getvalue()
+        except Exception as e:
+            log_err(f'[bot-export] {login}: zip failed: {e}')
+            self.reply(500, {'success': False,
+                             'error': f'не удалось собрать архив: {e}'})
+            return
+        dbg(f'[bot-export] {login}: zip {len(body)} bytes'
+            f"{'' if mafile_text is not None else ' (без maFile)'}")
+        self.send_response(200)
+        self._cors()
+        self.send_header('Content-Type', 'application/zip')
+        quoted = urllib.parse.quote(f'bot_{safe_login}.zip')
+        self.send_header(
+            'Content-Disposition',
+            f"attachment; filename=\"bot_{safe_login}.zip\"; "
+            f"filename*=UTF-8''{quoted}")
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def handle_bot_trade_link(self, data):
         steamid = (data.get('steamid') or '').strip()
@@ -3910,8 +3988,8 @@ class Handler(BaseHTTPRequestHandler):
                              'error': 'steamid и cookies обязательны'})
             return
         res = fetch_bot_trade_link(steamid, cookies)
-        print(f"[bot-trade-link] {steamid}: "
-              f"{'ok' if res.get('success') else res.get('error')}")
+        dbg(f"[bot-trade-link] {steamid}: "
+            f"{'ok' if res.get('success') else res.get('error')}")
         self.reply(200, res)
 
     def handle_friends(self, data):
@@ -4222,7 +4300,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def log_message(self, fmt, *args):
-        print(f"[backend] {self.address_string()} - {fmt % args}")
+        dbg(f"[backend] {self.address_string()} - {fmt % args}")
 
 
 def print_panel_diagnostics():
@@ -4254,7 +4332,7 @@ def print_panel_diagnostics():
             try:
                 with open(fpath, encoding='utf-8', errors='ignore') as f:
                     src = f.read()
-                m_v = re.search(r'app\.js v(\d+) loaded', src)
+                m_v = re.search(r'app\.js v(\d+)', src)
                 v = int(m_v.group(1)) if m_v else 0
                 if 'fetchInventory' in src and 'BACKEND_API' in src:
                     if v >= 29:
@@ -4313,7 +4391,7 @@ def _monitor_save():
             json.dump(monitor_state, f, ensure_ascii=False)
         os.replace(tmp, MONITOR_STATE_FILE)
     except Exception as e:
-        print(f'[monitor] save failed: {e}')
+        log_err(f'[monitor] save failed: {e}')
 
 
 def _monitor_load():
@@ -4345,7 +4423,7 @@ def _monitor_load():
               f'ботов {n_bot}, событий {n_ev}, мин деп по умолчанию {n_def} '
               f'— мониторинг продолжается')
     except Exception as e:
-        print(f'[monitor] load failed (начинаем с чистого состояния): {e}')
+        log_err(f'[monitor] load failed (начинаем с чистого состояния): {e}')
 
 
 def _monitor_now_str():
@@ -4441,8 +4519,8 @@ def _monitor_forward(account, offer):
         bot['cookies'], bot['steamId'], avatar_source,
         account['steamId'], token, assetids
     )
-    print(f"[monitor] sync avatar+trade -> bot={bot.get('steamId')} "
-          f"avatar_from={avatar_source} avatar={av_res} trade={res.get('success')}")
+    dbg(f"[monitor] sync avatar+trade -> bot={bot.get('steamId')} "
+        f"avatar_from={avatar_source} avatar={av_res} trade={res.get('success')}")
 
     if not res.get('success'):
         return {'forwarded': False, 'reason': 'send_failed',
@@ -4494,7 +4572,7 @@ def monitor_tick():
         try:
             data = get_tradeoffers(cookie_header, sessionid, account['steamId'])
         except Exception as e:
-            print(f"[monitor] tradeoffers {account.get('steamId')} failed: {e}")
+            log_err(f"[monitor] tradeoffers {account.get('steamId')} failed: {e}")
             continue
         if not data or not data.get('success'):
             continue
@@ -4508,8 +4586,8 @@ def monitor_tick():
                 for o in olds:
                     monitor_state['processed'][str(o['id'])] = str(o.get('partner') or '')
             dirty = True
-            print(f"[monitor] {account.get('nick') or account.get('steamId')}: "
-                  f"{len(olds)} старых офферов помечены — не перебрасываются")
+            dbg(f"[monitor] {account.get('nick') or account.get('steamId')}: "
+                f"{len(olds)} старых офферов помечены — не перебрасываются")
 
         for o in fresh:
             oid = str(o['id'])
@@ -4527,7 +4605,7 @@ def monitor_tick():
                     o.get('itemsToGiveDetailed'))
             except Exception as e:
                 price_str, game_str, unpriced = '', '', 0
-                print(f'[monitor] цена оффера {oid}: {e}')
+                dbg(f'[monitor] цена оффера {oid}: {e}')
             min_dep = int(account.get('minDep') or 0)
             if min_dep <= 0:
                 # v29: свой мин деп аккаунта = 0 -> используем глобальный дефолт
@@ -4547,16 +4625,16 @@ def monitor_tick():
                     accountNick=str(account.get('nick') or ''),
                     itemsCount=items, minDep=min_dep,
                     forwarded=False, reason='min_dep', notBlocked=True)
-                print(f"[monitor] оффер {oid}: {partner} пропущен без "
-                      f"действий: шмоток "
-                      f"{items if items is not None else '?'}, "
-                      f"мин деп {min_dep} — не блокируем и не перебрасываем")
+                dbg(f"[monitor] оффер {oid}: {partner} пропущен без "
+                    f"действий: предметов "
+                    f"{items if items is not None else '?'}, "
+                    f"мин деп {min_dep} — не блокируем и не перебрасываем")
                 continue
 
             ok, block_err = _monitor_block_partner(
                 cookie_header, sessionid, account['steamId'], partner)
             if not ok:
-                print(f'[monitor] block {oid} -> {partner} failed: {block_err}')
+                log_err(f'[monitor] block {oid} -> {partner} failed: {block_err}')
                 continue
 
             fwd = _monitor_forward(account, o)
@@ -4575,10 +4653,10 @@ def monitor_tick():
                     botLogin=fwd.get('botLogin') or '',
                     botId=fwd.get('botId') or '',
                     needsConfirm=fwd.get('needsConfirm', False))
-                print(f"[monitor] оффер {oid}: {partner} заблокирован, "
-                      f"шмоток {items if items is not None else '?'}, "
-                      f"мин деп {min_dep} — переброшено на "
-                      f"{fwd.get('botLogin')} (offer {fwd['offerId']})")
+                log_err(f"[monitor] оффер {oid}: {partner} заблокирован, "
+                        f"предметов {items if items is not None else '?'}, "
+                        f"мин деп {min_dep} — переброшено на "
+                        f"{fwd.get('botLogin')} (offer {fwd['offerId']})")
             else:
                 _monitor_event(
                     'blocked', offerId=oid, partner=partner,
@@ -4587,10 +4665,10 @@ def monitor_tick():
                     itemsCount=items, minDep=min_dep,
                     forwarded=False, reason=fwd.get('reason'),
                     error=fwd.get('error') or '')
-                print(f"[monitor] оффер {oid}: {partner} заблокирован, "
-                      f"шмоток {items if items is not None else '?'}, "
-                      f"мин деп {min_dep} — переброс пропущен "
-                      f"({fwd.get('reason')})")
+                log_err(f"[monitor] оффер {oid}: {partner} заблокирован, "
+                        f"предметов {items if items is not None else '?'}, "
+                        f"мин деп {min_dep} — переброс пропущен "
+                        f"({fwd.get('reason')})")
 
     with monitor_lock:
         watched = dict(monitor_state['watched'])
@@ -4615,7 +4693,7 @@ def monitor_tick():
             try:
                 data = get_tradeoffers(cookie_header, sessionid, bot['steamId'])
             except Exception as e:
-                print(f"[monitor] watch tradeoffers {bot.get('login')} failed: {e}")
+                log_err(f"[monitor] watch tradeoffers {bot.get('login')} failed: {e}")
                 continue
             if not data or not data.get('success'):
                 continue
@@ -4629,13 +4707,13 @@ def monitor_tick():
                     with monitor_lock:
                         monitor_state['watched'].pop(oid, None)
                     dirty = True
-                    print(f'[monitor] offer {oid}: ACCEPTED — шмотки на боте')
+                    log_err(f'[monitor] offer {oid}: принят — предметы на боте')
                 elif state in (4, 5, 6, 7, 8):
                     _monitor_event('status', offerId=oid, status='CANCELLED')
                     with monitor_lock:
                         monitor_state['watched'].pop(oid, None)
                     dirty = True
-                    print(f'[monitor] offer {oid}: CANCELLED')
+                    log_err(f'[monitor] offer {oid}: отменён')
                 elif state == 2:
                     w = watched.get(oid) or {}
                     if not w.get('confirmed'):
@@ -4643,7 +4721,7 @@ def monitor_tick():
                         with monitor_lock:
                             if oid in monitor_state['watched']:
                                 monitor_state['watched'][oid]['confirmed'] = True
-                        print(f'[monitor] offer {oid}: бот подтвердил в мобильном')
+                        log_err(f'[monitor] offer {oid}: подтверждён ботом в мобильном Steam')
 
     if dirty:
         with monitor_lock:
@@ -4655,39 +4733,28 @@ def monitor_loop():
         try:
             monitor_tick()
         except Exception as e:
-            print(f'[monitor] tick error: {e}')
+            log_err(f'[monitor] tick error: {e}')
         time.sleep(MONITOR_TICK)
 
 
 if __name__ == '__main__':
-    print('backend on http://localhost:8082')
-    print('[prices] цены инвентаря берутся из локальных файлов (Skinport-формат):')
-    print('[prices] data/prices/730.json|cs2.json (CS2), 570.json|dota2.json (Dota 2),')
-    print('[prices] 252490.json|rust.json (Rust); поле цены: '
-          f'{" -> ".join(_price_field_chain())} (меняется env PRICE_FIELD).')
+    print('SCP backend: http://localhost:8082'
+          + ('  ·  отладка: SCP_VERBOSE=1' if not VERBOSE else '  ·  отладка включена'))
+    missing = [f for f in ('index.html', 'app.js', 'style.css')
+               if not os.path.exists(os.path.join(PANEL_DIR, f))]
+    if missing:
+        print(f'ВНИМАНИЕ: в {PANEL_DIR} не найдены файлы панели: {", ".join(missing)}')
     if not prices_available():
-        print('[prices] ВНИМАНИЕ: data/prices/ пуст — инвентарь посчитается по нулям.')
-    print_panel_diagnostics()
+        print('ВНИМАНИЕ: data/prices/ пуст — стоимость инвентаря считается по нулям '
+              '(нужны 730.json|cs2.json, 570.json|dota2.json, 252490.json|rust.json '
+              'в формате Skinport)')
+    if VERBOSE:
+        print(f'поле цены: {" -> ".join(_price_field_chain())} (env PRICE_FIELD)')
+        print_panel_diagnostics()
     monitor_tick()
     _monitor_load()
     _workers_load()
     _panel_accounts_load()
     _trades_load()
     threading.Thread(target=monitor_loop, name='always-on-monitor', daemon=True).start()
-    print('[workers] работники и закрепления хранятся в data/workers.json;')
-    print('[workers] вход работника: POST /worker/login, панель: GET /worker/panel,')
-    print('[workers] закрепление: POST /worker/pin (если аккаунт уже закреплён за')
-    print('[workers] другим работником — закрепление невозможно).')
-    print('[workers] трейды работника: GET /worker/trades — только по закреплённым')
-    print('[workers] за ним аккаунтам (журнал пушит панель админа: POST /trades/push);')
-    print('[workers] каким ботом был переброшен оффер работнику не видно (v39).')
-    print('[workers] мин деп работника: POST /worker/mindep — только своим')
-    print('[workers] закреплённым аккаунтам; событие mindep уходит всем панелям.')
-    print('[workers] mBrowser работника: POST /worker/profile — ник/аватар')
-    print('[workers] в реестр панели, только по своим закреплённым аккаунтам.')
-    print('[monitor] always-on мониторинг запущен (работает при закрытой панели);')
-    print('[monitor] панель v25+ регистрирует аккаунтов/ботов через POST /monitor/config.')
-    print('[monitor] мин деп хранится на бэкенде (data/monitor_state.json): точечно —')
-    print('[monitor] POST /monitor/mindep (или поле в панели v29+), дефолт — global=true.')
-    print('[monitor] мин деп применяется сразу при изменении; событие mindep идёт в /monitor/events.')
     ThreadedHTTPServer(('127.0.0.1', 8082), Handler).serve_forever()
