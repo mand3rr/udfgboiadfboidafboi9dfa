@@ -36,6 +36,21 @@ def log_err(*args):
     print(*args, flush=True)
 
 
+def _hash_password(password: str, salt: bytes = None) -> str:
+    if salt is None:
+        salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 100_000)
+    return salt.hex() + ':' + dk.hex()
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        salt_hex, dk_hex = stored.split(':', 1)
+        salt = bytes.fromhex(salt_hex)
+        dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 100_000)
+        return hmac.compare_digest(dk.hex(), dk_hex)
+    except Exception:
+        return False
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PANEL_DIR = os.path.join(BASE_DIR, 'panel')
 DATA_DIR = os.path.join(BASE_DIR, 'data')
@@ -133,6 +148,35 @@ HEADERS = {
 }
 
 FINALIZE_URL = 'https://login.steampowered.com/jwt/finalizelogin'
+
+
+SESSIONS_FILE = os.path.join(DATA_DIR, 'sessions.json')
+sessions_lock = threading.Lock()
+sessions = {}
+
+def _load_sessions():
+    global sessions
+    if os.path.exists(SESSIONS_FILE):
+        try:
+            with open(SESSIONS_FILE, encoding='utf-8') as f:
+                sessions = json.load(f)
+        except Exception:
+            sessions = {}
+
+def _save_sessions():
+    tmp = SESSIONS_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(sessions, f)
+    os.replace(tmp, SESSIONS_FILE)
+    try: os.chmod(SESSIONS_FILE, 0o600)
+    except Exception: pass
+
+def _validate_token(token):
+    with sessions_lock:
+        s = sessions.get(token)
+        if not s or s.get('exp', 0) < time.time():
+            return None
+        return s
 
 
 def _cookies_to_session(cookies):
@@ -2189,11 +2233,38 @@ def _worker_accounts_payload(pinned):
 
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS, GET')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        origin = self.headers.get('Origin', '')
+        allowed = ('http://localhost:8080', 'http://127.0.0.1:8080')
+        if origin in allowed:
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Access-Control-Allow-Credentials', 'true')
+            self.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+            self.send_header('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
+
+    def _require_auth(self):
+        token = None
+        auth = self.headers.get('Authorization', '')
+        if auth.startswith('Bearer '):
+            token = auth[7:].strip()
+        if not token:
+            qs = urllib.parse.urlparse(self.path).query
+            token = urllib.parse.parse_qs(qs).get('token', [''])[0]
+        if not token:
+            self.reply(401, {'success': False, 'error': 'missing token'})
+            return None
+        session = _validate_token(token)
+        if not session:
+            self.reply(401, {'success': False, 'error': 'invalid or expired token'})
+            return None
+        return session
 
     def handle_trade_link(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             cookies = data.get('cookies') or []
             steamid = str(data.get('steamid') or '').strip()
@@ -2210,6 +2281,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_send_trade(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             blocked_steamid = str(
                 data.get('blockedSteamId')
@@ -2243,9 +2320,33 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
+        def handle_trades_accepted(self):
+            # лёгкий endpoint для бота: последние accepted
+            # защита простым секретом в заголовке
+            secret = self.headers.get('X-Bot-Secret', '')
+            if secret != os.environ.get('BOT_SECRET', 'change-me'):
+                self.reply(403, {'success': False, 'error': 'forbidden'})
+                return
+            try:
+                # trades уже пушатся в TRADES_FILE
+                with open(TRADES_FILE, encoding='utf-8') as f:
+                    all_trades = json.load(f)
+                accepted = [t for t in (all_trades if isinstance(all_trades, list) else [])
+                            if str(t.get('status') or '').upper() in ('ACCEPTED', 'ЗАВЕРШЁН')]
+                # последние 20
+                self.reply(200, {'success': True, 'trades': accepted[-20:]})
+            except Exception as e:
+                self.reply(500, {'success': False, 'error': str(e)})
+
     # ── v33: работники и закрепление аккаунтов ──────────────────────
 
     def handle_workers_list(self):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             with workers_lock:
                 out = []
@@ -2278,32 +2379,47 @@ class Handler(BaseHTTPRequestHandler):
         try:
             login = str(data.get('login') or '').strip().lower()
             password = str(data.get('pass') or '')
-            out = None
+            if not login or not password:
+                self.reply(400, {'success': False, 'error': 'empty'})
+                return
+
             with workers_lock:
                 worker = next((w for w in workers_state['workers']
                                if str(w.get('login') or '').lower() == login), None)
-                if not worker or not worker.get('pass') \
-                        or worker['pass'] != password:
-                    out = {'success': False,
-                           'error': 'Неверный логин или пароль'}
-                elif not worker.get('enabled'):
-                    out = {'success': False,
-                           'error': 'Доступ не выдан — обратитесь к администратору'}
-                else:
-                    # повторный вход (двойной клик и т.п.) не выдаёт новый
-                    # токен — иначе он убьёт сессию первой вкладки
-                    if not worker.get('token'):
-                        worker['token'] = secrets.token_hex(16)
-                        _workers_save()
-                    out = {'success': True, 'name': worker.get('name'),
-                           'login': worker.get('login'),
-                           'token': worker['token']}
-            who = login or '?'
-            if out.get('success'):
-                who = f"{out.get('name')} ({out.get('login')})"
-            dbg(f'[workers] вход {who}: '
-                f'{"ок" if out.get("success") else out.get("error")}')
-            self.reply(200, out)
+                if not worker or not worker.get('enabled'):
+                    self.reply(401, {'success': False, 'error': 'Неверный логин или пароль'})
+                    return
+
+                stored = worker.get('pass') or ''
+                if ':' not in stored:
+                    if stored != password:
+                        self.reply(401, {'success': False, 'error': 'Неверный логин или пароль'})
+                        return
+                    worker['pass'] = _hash_password(password)
+                    _workers_save()
+                elif not _verify_password(password, stored):
+                    self.reply(401, {'success': False, 'error': 'Неверный логин или пароль'})
+                    return
+
+                token = secrets.token_urlsafe(32)
+                with sessions_lock:
+                    sessions[token] = {
+                        'role': 'worker',
+                        'login': login,
+                        'name': worker.get('name') or login,
+                        'exp': time.time() + 3600
+                    }
+                    _save_sessions()
+
+                worker['token'] = token
+                _workers_save()
+
+            self.reply(200, {
+                'success': True,
+                'token': token,
+                'login': login,
+                'name': worker.get('name') or login
+            })
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
@@ -2312,34 +2428,50 @@ class Handler(BaseHTTPRequestHandler):
         try:
             login = str(data.get('login') or '').strip().lower()
             password = str(data.get('pass') or '')
-            out = None
+            if not login or not password:
+                self.reply(400, {'success': False, 'error': 'empty'})
+                return
+
             with admins_lock:
                 admin = next((a for a in admins_state['admins']
                               if str(a.get('login') or '').lower() == login), None)
-                if not admin or not admin.get('pass') \
-                        or admin['pass'] != password:
-                    out = {'success': False,
-                           'error': 'Неверный логин или пароль'}
-                elif not admin.get('enabled'):
-                    out = {'success': False,
-                           'error': 'Доступ отозван — обратитесь к главному администратору'}
-                else:
-                    # повторный вход не выдаёт новый токен — иначе он
-                    # убьёт сессию первой вкладки (как у работников)
-                    if not admin.get('token'):
-                        admin['token'] = secrets.token_hex(16)
-                        _admins_save()
-                    out = {'success': True, 'name': admin.get('name'),
-                           'login': admin.get('login'),
-                           'role': admin.get('role') or 'admin',
-                           'token': admin['token']}
-            who = login or '?'
-            if out.get('success'):
-                who = f"{out.get('name')} ({out.get('login')}," \
-                      f" {out.get('role')})"
-            dbg(f'[admins] вход {who}: '
-                f'{"ок" if out.get("success") else out.get("error")}')
-            self.reply(200, out)
+                if not admin or not admin.get('enabled'):
+                    self.reply(401, {'success': False, 'error': 'Неверный логин или пароль'})
+                    return
+
+                stored = admin.get('pass') or ''
+                # поддержка старых plain-паролей: если нет ':' — считаем plain и сразу хэшируем
+                if ':' not in stored:
+                    if stored != password:
+                        self.reply(401, {'success': False, 'error': 'Неверный логин или пароль'})
+                        return
+                    admin['pass'] = _hash_password(password)
+                    _admins_save()
+                elif not _verify_password(password, stored):
+                    self.reply(401, {'success': False, 'error': 'Неверный логин или пароль'})
+                    return
+
+                token = secrets.token_urlsafe(32)
+                with sessions_lock:
+                    sessions[token] = {
+                        'role': 'admin',
+                        'login': login,
+                        'name': admin.get('name') or login,
+                        'role_detail': admin.get('role') or 'admin',
+                        'exp': time.time() + 3600
+                    }
+                    _save_sessions()
+
+                admin['token'] = token  # для совместимости со старым кодом
+                _admins_save()
+
+            self.reply(200, {
+                'success': True,
+                'token': token,
+                'login': login,
+                'name': admin.get('name') or login,
+                'role': admin.get('role') or 'admin'
+            })
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
@@ -2354,22 +2486,34 @@ class Handler(BaseHTTPRequestHandler):
         return admin, None
 
     def handle_admin_me(self):
-        # проверка сессии: панель вызывает после загрузки (F5) и по таймеру
-        try:
+        # поддерживаем и старый query-токен, и новый Bearer
+        token = None
+        auth = self.headers.get('Authorization', '')
+        if auth.startswith('Bearer '):
+            token = auth[7:].strip()
+        if not token:
             qs = urllib.parse.urlparse(self.path).query
             token = urllib.parse.parse_qs(qs).get('token', [''])[0]
-            admin, err = self._admin_session(token)
-            if err:
-                self.reply(err['status'], err['payload'])
-                return
-            self.reply(200, {'success': True,
-                             'name': admin.get('name'),
-                             'login': admin.get('login'),
-                             'role': admin.get('role') or 'admin'})
-        except Exception as e:
-            self.reply(500, {'success': False, 'error': str(e)})
+
+        session = _validate_token(token)
+        if not session or session.get('role') not in ('admin', 'main'):
+            self.reply(401, {'success': False, 'error': 'Сессия недействительна — войдите заново'})
+            return
+
+        self.reply(200, {
+            'success': True,
+            'name': session.get('name'),
+            'login': session.get('login'),
+            'role': session.get('role_detail') or session.get('role') or 'admin'
+        })
 
     def handle_admin_logout(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             token = str(data.get('token') or '')
             with admins_lock:
@@ -2383,6 +2527,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_admins_list(self):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # список админов: только главному админу (управление — его право)
         try:
             qs = urllib.parse.urlparse(self.path).query
@@ -2409,6 +2559,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_admins_add(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # выдать панель с правами админа — только главный админ
         try:
             me, err = self._admin_session(data.get("token"))
@@ -2472,6 +2628,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_admins_update(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # отозвать/выдать доступ, сменить пароль — только главный админ.
         # Сам у себя права забирать нельзя; главного админа трогать нельзя.
         try:
@@ -2528,6 +2690,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_admins_remove(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # удалить выданного админа — только главный, не себя
         try:
             me, err = self._admin_session(data.get("token"))
@@ -2564,6 +2732,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_worker_panel(self):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             qs = urllib.parse.urlparse(self.path).query
             token = str(urllib.parse.parse_qs(qs).get('token', [''])[0])
@@ -2589,6 +2763,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_worker_mindep(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # v35: работник ставит мин деп своему закреплённому аккаунту.
         # Бэкенд проверяет: токен, доступ и что аккаунт закреплён именно
         # за этим работником; меняется то же значение, что и у админа
@@ -2637,6 +2817,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_worker_profile(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # v37: работник сохранил mBrowser (ник/аватар Steam-профиля) —
         # обновляем запись в реестре панельных аккаунтов, чтобы опрос
         # /worker/panel не возвращал старый ник. Разрешено менять только
@@ -2680,6 +2866,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_worker_pin(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             token = str(data.get('token') or '').strip()
             steamid = str(data.get('steamId') or '').strip()
@@ -2731,6 +2923,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_worker_unpin(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             token = str(data.get('token') or '').strip()
             steamid = str(data.get('steamId') or '').strip()
@@ -2759,6 +2957,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_worker_trades(self):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # журнал трейдов работника: только записи аккаунтов,
         # закреплённых за ним (фильтр по SteamID на бэкенде)
         try:
@@ -2787,6 +2991,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_trades_push(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # панель админа (v34+) пушит свой журнал трейдов целиком;
         # записи без SteamID/offerId и мусорные поля отбрасываются
         try:
@@ -2806,6 +3016,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_workers_add(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             name = str(data.get('name') or '').strip()
             contact = str(data.get('contact') or '').strip()
@@ -2853,6 +3069,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_workers_update(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             wid = str(data.get('id') or '').strip()
             new_pass = data.get('pass')
@@ -2886,6 +3108,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_workers_remove(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             wid = str(data.get('id') or '').strip()
             with workers_lock:
@@ -2905,6 +3133,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_panel_accounts(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             accounts = data.get('accounts')
             if not isinstance(accounts, list):
@@ -3109,6 +3343,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {'error': 'not found'})
 
     def handle_monitor_config(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             accounts_in = data.get('accounts') or []
             bots_in = data.get('bots') or []
@@ -3187,6 +3427,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_monitor_mindep(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             is_global = bool(data.get('global'))
             try:
@@ -3240,6 +3486,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_monitor_state(self):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             with monitor_lock:
                 accounts = [{
@@ -3260,6 +3512,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_monitor_events(self):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         try:
             qs = urllib.parse.urlparse(self.path).query
             try:
@@ -3309,6 +3567,12 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def handle_update_profile(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -3502,6 +3766,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_update_avatar(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         avatar_url = str(data.get('avatarUrl') or '').strip()
         if not avatar_url or not avatar_url.startswith(('http://', 'https://')):
             self.reply(400, {'success': False, 'error': 'avatarUrl must be an http(s) URL'})
@@ -3602,6 +3872,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_check_session(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -3666,6 +3942,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_statuses(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         steamids = data.get('steamids') or []
         if isinstance(steamids, str):
             try:
@@ -3809,6 +4091,12 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {'success': True, 'results': results})
 
     def handle_profile_info(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -3981,6 +4269,12 @@ class Handler(BaseHTTPRequestHandler):
                               + (f' ({extra})' if extra else ''))})
 
     def handle_friend_action(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -4204,6 +4498,12 @@ class Handler(BaseHTTPRequestHandler):
                             'error': f'non-JSON response: {text[:200]}'})
 
     def handle_inventory(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         steamid = str(data.get('steamid') or '').strip()
         if not steamid.isdigit() or len(steamid) != 17:
             self.reply(400, {'success': False,
@@ -4230,6 +4530,12 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, run_inventory_parse(steamid, force=force))
 
     def handle_tradeoffers(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -4282,6 +4588,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {'success': False, 'error': f'ошибка: {e}'})
 
     def handle_bot_export(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         # v43: выгрузка бота из таблицы — ZIP-архив с maFile и файлом
         # логина/пароля. Данные приходят из панели (localStorage админа):
         # бэкенд собирает архив и отдаёт его как вложение application/zip.
@@ -4338,6 +4650,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_bot_trade_link(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         steamid = (data.get('steamid') or '').strip()
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
@@ -4355,6 +4673,12 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, res)
 
     def handle_friends(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -4419,6 +4743,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {'success': False, 'error': str(e)})
 
     def handle_privacy(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -4518,6 +4848,12 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def handle_update_privacy(self, data):
+        session = self._require_auth()
+        if not session:
+            return
+        if self.path.startswith('/monitor') and session.get('role') != 'admin':
+            self.reply(403, {'success': False, 'error': 'admin only'})
+            return
         cookies = data.get('cookies') or []
         if isinstance(cookies, str):
             try:
@@ -4581,9 +4917,12 @@ class Handler(BaseHTTPRequestHandler):
             ps = {}
             for k, v in current['privacy'].items():
                 ps[name_map.get(k, k)] = value_map.get(v, v)
-            comments = current['comments']
+            comments = current.get('comments')
             comment_map = {'private': 2, 'friendsonly': 0, 'anyone': 1}
-            comments = comment_map.get(comments, comments)
+            if isinstance(comments, str):
+                comments = comment_map.get(comments, comments)
+            else:
+                comments = 2  # private по умолчанию
 
             field_map = {
                 'profile': 'PrivacyProfile',
@@ -4595,7 +4934,11 @@ class Handler(BaseHTTPRequestHandler):
             }
             for key, val in settings.items():
                 if key == 'comments':
-                    comments = comment_map.get(val, val) if isinstance(val, str) else val
+                    if isinstance(val, str):
+                        comments = comment_map.get(val, 2)
+                    else:
+                        comments = 2
+                    continue
                     continue
                 if key not in field_map:
                     self.reply(400, {'success': False,
@@ -5123,5 +5466,6 @@ if __name__ == '__main__':
     _admins_load()   # v44: администраторы панели (data/admins.json)
     _panel_accounts_load()
     _trades_load()
+    _load_sessions()
     threading.Thread(target=monitor_loop, name='always-on-monitor', daemon=True).start()
     ThreadedHTTPServer(('127.0.0.1', 8082), Handler).serve_forever()
