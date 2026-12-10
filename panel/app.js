@@ -9,7 +9,10 @@ const WORKER_NOTES_KEY = 'scp_worker_notes_v1';
 const API_BASE_URL = '/api';
 const BACKEND_API = 'http://localhost:8082';
 
-console.log('[scp] app.js v40 loaded (цены инвентаря считаются из локальных файлов Skinport-формата в data/prices/, без LOLZTEAM API)');
+// SCP Control Panel — app.js v43 (выгрузка бота: ZIP с maFile и логином/
+// паролем прямо из таблицы ботов; цены инвентаря считаются из локальных
+// файлов Skinport-формата в data/prices/). Консоль браузера не
+// используется: все сообщения панели выводятся уведомлениями toast().
 
 const ICONS = {
   cookie: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M11.496 2c.324-.016.558.292.529.615a4 4 0 0 0 4.235 4.368.713.713 0 0 1 .758.757 4 4 0 0 0 4.366 4.237c.323-.03.63.204.614.527a10 10 0 0 1-2.915 6.566A1 1 0 1 1 4.93 4.918 10 10 0 0 1 11.496 2"/><path d="M11 17h.01"/><path d="M12 12h.01"/><path d="M16 16h.01"/><path d="M16 3h.01"/><path d="M21 4h.01"/><path d="M21 8h.01"/><path d="M7 14h.01"/><path d="M9 8h.01"/></svg>',
@@ -18,7 +21,8 @@ const ICONS = {
   copy: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
   trash: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
-  key: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L20.5 2.5"/><path d="M15.5 7.5l3 3"/><path d="M13 10l2 2"/></svg>'
+  key: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L20.5 2.5"/><path d="M15.5 7.5l3 3"/><path d="M13 10l2 2"/></svg>',
+  download: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>'
 };
 
 const PANEL_VERSION = 25;
@@ -110,9 +114,7 @@ async function pushMonitorConfig() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accounts: cleanAccounts, bots: cleanBots })
     });
-  } catch (e) {
-    console.warn('[monitor/config] push failed:', e.message);
-  }
+  } catch (e) {}
 }
 
 function scheduleMonitorConfigPush() {
@@ -144,7 +146,7 @@ function pushPanelAccounts() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accounts: list })
     }).catch(() => {});
-  } catch (e) { console.warn('[panel-accounts] push failed:', e.message); }
+  } catch (e) {}
 }
 
 function applyRoleUI() {
@@ -167,7 +169,10 @@ function showApp() {
   $('app').style.display = 'flex';
   applyRoleUI();
   if (isAdmin()) {
-    loadData(); render(); renderTrades(); renderBots(); refreshWorkers();
+    loadData();
+    finalizeExpiredPreparing(false); // пока панель была закрыта, трейд-бан мог закончиться
+    syncBotUsedStatus(); // v41: боты с принятым обменом — «использованные»
+    render(); renderTrades(); renderBots(); refreshWorkers();
     syncMinDepAndPush(); pushPanelAccounts();
     pushTradesToBackend(); // v34: журнал трейдов на бэкенде — для вкладки «Трейды» работника
   } else {
@@ -208,7 +213,7 @@ async function attemptLogin() {
         $('loginError').textContent = (data && data.error) || 'Неверный логин или пароль';
       }
     } catch (e) {
-      $('loginError').textContent = 'Бэкенд недоступен: ' + e.message;
+      $('loginError').textContent = 'Сервер недоступен — проверьте соединение';
     }
   } finally {
     _loginInflight = false;
@@ -267,7 +272,31 @@ function escapeHtml(v = '') {
       + '@keyframes scp-rotate{from{transform:rotate(0)}to{transform:rotate(360deg)}}'
       + 'input.min-dep{transition:border-color .25s,box-shadow .25s}'
       + 'input.min-dep.md-saved{border-color:#6ff08f!important;box-shadow:0 0 0 2px rgba(111,240,143,.22)}'
-      + 'input.min-dep.md-error{border-color:#e05656!important;box-shadow:0 0 0 2px rgba(224,86,86,.22)}';
+      + 'input.min-dep.md-error{border-color:#e05656!important;box-shadow:0 0 0 2px rgba(224,86,86,.22)}'
+      // ── Всплывающие уведомления ──
+      + '#toastStack{position:fixed;top:16px;right:16px;z-index:3000;display:flex;flex-direction:column;gap:10px;width:min(340px,calc(100vw - 32px));pointer-events:none;font-family:inherit}'
+      + '.scp-toast{position:relative;pointer-events:auto;display:flex;align-items:flex-start;gap:11px;padding:12px 30px 15px 14px;border-radius:12px;background:rgba(26,20,31,.94);border:1px solid #2a2230;box-shadow:0 14px 34px rgba(0,0,0,.5);backdrop-filter:blur(10px);color:#e8d5dc;font-size:12.5px;line-height:1.45;overflow:hidden;transform:translateX(18px);opacity:0;transition:transform .32s cubic-bezier(.2,.9,.3,1.15),opacity .3s}'
+      + '.scp-toast.in{transform:translateX(0);opacity:1}'
+      + '.scp-toast.out{transform:translateX(18px);opacity:0;transition:transform .28s ease,opacity .22s ease}'
+      + '.scp-toast .t-icon{flex:none;width:19px;height:19px;margin-top:1px}'
+      + '.scp-toast .t-icon svg{width:100%;height:100%;display:block}'
+      + '.scp-toast .t-title{font-size:10.5px;font-weight:700;letter-spacing:.7px;text-transform:uppercase;margin-bottom:3px}'
+      + '.scp-toast .t-msg{word-break:break-word}'
+      + '.scp-toast .t-close{position:absolute;top:7px;right:8px;width:18px;height:18px;border:0;border-radius:6px;background:transparent;color:#7d7290;font-size:14px;line-height:18px;text-align:center;cursor:pointer;opacity:0;transition:opacity .2s,background .2s;padding:0;font-family:inherit}'
+      + '.scp-toast:hover .t-close{opacity:.85}'
+      + '.scp-toast .t-close:hover{opacity:1;background:rgba(255,255,255,.08)}'
+      + '.scp-toast .t-bar{position:absolute;left:0;bottom:0;height:2px;width:100%;transform-origin:left;background:#9db4f5;animation:scp-tbar linear forwards}'
+      + '.scp-toast:hover .t-bar{animation-play-state:paused}'
+      + '@keyframes scp-tbar{from{transform:scaleX(1)}to{transform:scaleX(0)}}'
+      + '.scp-toast.t-success .t-icon,.scp-toast.t-success .t-title{color:#7ee0a3}'
+      + '.scp-toast.t-success .t-bar{background:#7ee0a3}'
+      + '.scp-toast.t-error .t-icon,.scp-toast.t-error .t-title{color:#ff8f9c}'
+      + '.scp-toast.t-error .t-bar{background:#e05656}'
+      + '.scp-toast.t-warning .t-icon,.scp-toast.t-warning .t-title{color:#e8c46f}'
+      + '.scp-toast.t-warning .t-bar{background:#e8c46f}'
+      + '.scp-toast.t-info .t-icon,.scp-toast.t-info .t-title{color:#9db4f5}'
+      + '.scp-toast.t-info .t-bar{background:#9db4f5}'
+      + '@media (prefers-reduced-motion: reduce){.scp-toast{transition:opacity .2s;transform:none}.scp-toast .t-bar{display:none}}';
   document.head.appendChild(s);
 })();
 
@@ -279,10 +308,55 @@ function flashMinDep(el, ok) {
   el._mdFlash = setTimeout(() => el.classList.remove('md-saved', 'md-error'), ok ? 900 : 1800);
 }
 
-function toast(msg, ms = 2200) {
-  const t = $('toast'); if (!t) return;
-  t.textContent = msg; t.classList.add('show');
-  setTimeout(() => t.classList.remove('show'), ms);
+// ── Всплывающие уведомления ──────────────────────────────────────────
+// Стек карточек в правом верхнем углу: иконка, заголовок, сообщение и
+// прогресс-бар; плавное появление/скрытие, наведение ставит таймер на
+// паузу. Совместимо со старыми вызовами toast(msg) и toast(msg, ms);
+// новые вызовы: toast(msg, { type: 'success'|'error'|'warning'|'info',
+//                            title: 'Заголовок', ms: 4000 })
+const TOAST_ICONS = {
+  success: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.2"/><path d="M8.4 12.4l2.5 2.5 4.7-5.3"/></svg>',
+  error: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.2"/><path d="M12 7.6v5.2"/><path d="M12 16.5h.01"/></svg>',
+  warning: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L2.9 16.9a2 2 0 0 0 1.7 3h14.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9.6v4"/><path d="M12 16.9h.01"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.2"/><path d="M12 11.2v4.8"/><path d="M12 7.6h.01"/></svg>'
+};
+
+function toast(msg, ms, opts) {
+  if (ms && typeof ms === 'object') { opts = ms; ms = opts.ms; }
+  opts = opts || {};
+  const type = TOAST_ICONS[opts.type] ? opts.type : 'info';
+  const dur = Math.max(1200,
+      Number(ms) > 0 ? Number(ms)
+          : Number(opts.ms) > 0 ? Number(opts.ms)
+              : (type === 'error' ? 4500 : 2800));
+  let stack = $('toastStack');
+  if (!stack) {
+    stack = document.createElement('div');
+    stack.id = 'toastStack';
+    document.body.appendChild(stack);
+  }
+  while (stack.children.length >= 5) stack.firstElementChild.remove();
+  const el = document.createElement('div');
+  el.className = 'scp-toast t-' + type;
+  el.setAttribute('role', 'status');
+  const titleHtml = opts.title ? `<div class="t-title">${escapeHtml(opts.title)}</div>` : '';
+  el.innerHTML = `<span class="t-icon">${TOAST_ICONS[type]}</span>`
+      + `<div class="t-body">${titleHtml}<div class="t-msg">${escapeHtml(msg)}</div></div>`
+      + `<button class="t-close" type="button" aria-label="Закрыть">×</button>`
+      + `<span class="t-bar" style="animation-duration:${dur}ms"></span>`;
+  stack.appendChild(el);
+  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('in')));
+  const kill = () => {
+    if (el._dead) return;
+    el._dead = true;
+    el.classList.remove('in');
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 350);
+  };
+  let remain = dur, started = Date.now(), timer = setTimeout(kill, remain);
+  el.querySelector('.t-close').addEventListener('click', () => { clearTimeout(timer); kill(); });
+  el.addEventListener('mouseenter', () => { clearTimeout(timer); remain = Math.max(remain - (Date.now() - started), 900); });
+  el.addEventListener('mouseleave', () => { started = Date.now(); timer = setTimeout(kill, remain); });
 }
 
 function switchPage(page) {
@@ -317,7 +391,7 @@ function switchPage(page) {
 function render() {
   const body = $('rows');
   if (!accounts.length) {
-    body.innerHTML = '<tr><td colspan="10" class="empty"><div class="emptyicon">◈</div><strong>Аккаунтов пока нет</strong>Добавьте первый через вкладку «Боты».</td></tr>';
+    body.innerHTML = '<tr><td colspan="10" class="empty"><div class="emptyicon">◈</div><strong>Список аккаунтов пуст</strong>Добавьте аккаунт во вкладке «Боты».</td></tr>';
   } else {
     body.innerHTML = accounts.map((a, i) => `<tr>
       <td style="color:#858ba3">${i+1}</td>
@@ -327,7 +401,7 @@ function render() {
       <td><span class="status ${a.valid === 'valid' ? 'valid' : 'invalid'}">${a.valid === 'valid' ? '● VALID' : '● NOT VALID'}</span></td>
       <td>${presenceHtml(a)}</td>
       <td class="login-date">${escapeHtml(a.loginDate || '—')}</td>
-      <td><input class="min-dep" type="number" data-id="${a.id}" value="${a.minDep || 0}" min="0" placeholder="${defaultMinDep > 0 ? 'по умолч. ' + defaultMinDep : '0'}" title="Мин. число шмоток для переброса. 0 = значение по умолчанию (${defaultMinDep > 0 ? defaultMinDep : 'выкл'}). Сохраняется на бэкенде сразу при вводе." oninput="onMinDepInput(this,'${a.id}')" onchange="updateMinDep('${a.id}',this.value,this)"></td>
+      <td><input class="min-dep" type="number" data-id="${a.id}" value="${a.minDep || 0}" min="0" placeholder="${defaultMinDep > 0 ? 'по умолч. ' + defaultMinDep : '0'}" title="Мин. количество предметов для переброса. 0 — значение по умолчанию (${defaultMinDep > 0 ? defaultMinDep : 'выкл'}). Сохраняется автоматически при вводе." oninput="onMinDepInput(this,'${a.id}')" onchange="updateMinDep('${a.id}',this.value,this)"></td>
       <td><input class="note" value="${escapeHtml(a.note || '')}" placeholder="Добавить заметку..." onchange="updateNote('${a.id}',this.value)"></td>
       <td><div class="actions"><button class="iconbtn" title="Копировать Steam ID" onclick="copySteamId('${a.id}')">${ICONS.copyId}</button><button class="iconbtn" title="Копировать куки" onclick="copyCookies('${a.id}')">${ICONS.cookie}</button><button class="iconbtn" title="mBrowser" onclick="openMBrowser('${a.id}')">${ICONS.planet}</button><button class="iconbtn" title="Обновить сессию" onclick="refreshSession('${a.id}', this)">${ICONS.refresh}</button><button class="iconbtn danger" title="Удалить" onclick="removeAccount('${a.id}')">${ICONS.trash}</button></div></td>
     </tr>`).join('');
@@ -393,21 +467,18 @@ async function updateMinDep(id, value, srcEl) {
     const data = await res.json().catch(() => null);
     if (data && data.success) {
       _minDepLastPush.set(id, { v: Number(data.minDep) || 0, t: Date.now() });
-      console.log(`[min-dep] ${data.nick || data.steamId}: бэкенд сохранил мин деп = ${data.minDep} (мгновенно, без 60с)`);
       if (Number(data.minDep) !== Number(a.minDep)) { a.minDep = Number(data.minDep) || 0; persistAccounts(); }
       if (el) { el.classList.remove('md-error'); if (String(el.value).trim() !== '' && Number(el.value) !== a.minDep) el.value = a.minDep; }
       flashMinDep(el, true);
       // сразу подтягиваем реальные значения с бэкенда, не ждём 60с
       syncMinDepFromBackend();
     } else {
-      console.warn('[min-dep] бэкенд не сохранил значение:', (data && data.error) || `HTTP ${res.status}`);
       flashMinDep(el, false);
-      toast('⚠ Мин деп не сохранён на бэкенде — аккаунт ещё не в мониторе?');
+      toast('Мин. депозит не сохранён: аккаунт не найден в мониторе', { type: 'error' });
     }
   } catch (e) {
-    console.warn('[min-dep] push failed:', e.message);
     flashMinDep(el, false);
-    toast('⚠ Мин деп не отправлен (бэкенд недоступен?)');
+    toast('Мин. депозит не сохранён: сервер недоступен', { type: 'error' });
   }
 }
 
@@ -439,15 +510,12 @@ async function updateDefaultMinDep(value, srcEl) {
     if (data && data.success) {
       _defaultMinDepLastPush = { v: Number(data.minDep) || 0, t: Date.now() };
       if (Number(data.minDep) !== v) defaultMinDep = Number(data.minDep) || 0;
-      console.log(`[min-dep] глобальный дефолт = ${data.minDep} (для аккаунтов со своим значением 0) — применён мгновенно`);
       applyMinDepToDom(); // подсказки во всей таблице — сразу
       flashMinDep(el, true);
     } else {
-      console.warn('[min-dep] дефолт не сохранён:', (data && data.error) || `HTTP ${res.status}`);
       flashMinDep(el, false);
     }
   } catch (e) {
-    console.warn('[min-dep] default push failed:', e.message);
     flashMinDep(el, false);
   }
 }
@@ -467,7 +535,7 @@ function applyMinDepToDom() {
     if (document.activeElement !== el && String(el.value).trim() !== '' && Number(el.value || 0) !== Number(a.minDep || 0)) el.value = a.minDep || 0;
     const ph = defaultMinDep > 0 ? 'по умолч. ' + defaultMinDep : '0';
     if (el.placeholder !== ph) el.placeholder = ph;
-    const tt = `Мин. число шмоток для переброса. 0 = значение по умолчанию (${defaultMinDep > 0 ? defaultMinDep : 'выкл'}). Сохраняется на бэкенде сразу при вводе.`;
+    const tt = `Мин. количество предметов для переброса. 0 — значение по умолчанию (${defaultMinDep > 0 ? defaultMinDep : 'выкл'}). Сохраняется автоматически при вводе.`;
     if (el.title !== tt) el.title = tt;
   }
   const di = $('defaultMinDepInput');
@@ -492,11 +560,11 @@ async function syncMinDepFromBackend() {
     }
     if (changed) persistAccounts();
     applyMinDepToDom(); // v30: in-place, без потери фокуса (раньше был render())
-  } catch (e) { console.warn('[min-dep] sync failed:', e.message); }
+  } catch (e) {}
 }
 
 async function syncMinDepAndPush() { await syncMinDepFromBackend(); pushMonitorConfig(); }
-function copySteamId(id) { const a = accounts.find(x => x.id === id); if (!a) return; navigator.clipboard?.writeText(a.steamId).then(() => toast('Steam ID скопирован')).catch(() => toast('Не удалось скопировать')); }
+function copySteamId(id) { const a = accounts.find(x => x.id === id); if (!a) return; navigator.clipboard?.writeText(a.steamId).then(() => toast('Steam ID скопирован', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' })); }
 
 function openEdit(id) {
   const a = accounts.find(x => x.id === id); if (!a) return;
@@ -508,16 +576,16 @@ function openEdit(id) {
 function saveEdit() {
   const a = accounts.find(x => x.id === editingId); if (!a) return;
   Object.assign(a, { nick: $('editNick').value, avatar: $('editAvatar').value, bio: $('editBio').value, valid: $('editValid').value, friendId: $('friendId').value, blockId: $('blockId').value, privacy: $('privacy').value, meta: $('editMeta').value });
-  persistAccounts(); render(); closeModal('editModal'); toast('Изменения сохранены');
+  persistAccounts(); render(); closeModal('editModal'); toast('Изменения сохранены', { type: 'success' });
 }
 
 function removeAccount(id) {
   const a = accounts.find(x => x.id === id); if (!a) return;
-  if (!confirm(`Удалить запись ${a.nick || a.steamId}?`)) return;
+  if (!confirm(`Удалить аккаунт «${a.nick || a.steamId}»?`)) return;
   if (a.steamId && !deletedSteamIds.includes(a.steamId)) { deletedSteamIds.push(a.steamId); persistDeleted(); }
   accounts = accounts.filter(x => x.id !== id);
   if (typeof stopTradeMonitor === 'function') stopTradeMonitor(id);
-  persistAccounts(); render(); toast('Запись удалена');
+  persistAccounts(); render(); toast('Аккаунт удалён', { type: 'success' });
 }
 
 const INV_STALE_MS = 30 * 60 * 1000;
@@ -546,16 +614,16 @@ function applyInventoryData(acc, data) {
 async function fetchInventory(steamid, opts = {}) {
   if (!steamid || steamid === '0' || invLoading.has(steamid)) return null;
   invLoading.add(steamid);
-  if (opts.showToast) toast('Парсинг инвентаря (Steam + файлы цен): CS2, Dota 2, Rust...');
+  if (opts.showToast) toast('Загрузка инвентаря: CS2, Dota 2, Rust', { type: 'info' });
   try {
     const res = await fetch(`${BACKEND_API}/inventory`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamid, force: !!opts.force }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) { if (opts.showToast) toast('Ошибка инвентаря: ' + (data.error || `HTTP ${res.status}`)); return null; }
+    if (!data.success) { if (opts.showToast) toast('Инвентарь не загружен: ' + (data.error || `HTTP ${res.status}`), { type: 'error' }); return null; }
     const acc = accounts.find(x => x.steamId === steamid);
     if (acc) applyInventoryData(acc, data);
-    if (opts.showToast) toast(`Инвентарь: ${money(data.total.value)} · трейдбл ${money(data.total.tradableValue)}`);
+    if (opts.showToast) toast(`Инвентарь: ${money(data.total.value)} · к обмену ${money(data.total.tradableValue)}`, { type: 'success' });
     return data;
-  } catch (e) { if (opts.showToast) toast('Ошибка сети: ' + e.message); return null; }
+  } catch (e) { if (opts.showToast) toast('Сервер недоступен', { type: 'error' }); return null; }
   finally { invLoading.delete(steamid); }
 }
 
@@ -566,7 +634,7 @@ function renderInventoryModal(a) {
     <div class="gamecard">
       <div>
         <strong>${escapeHtml(g.game)}</strong>
-        <small>Трейдбл: <b style="color:#7ee0a3">${Number(g.tradableCount || 0)}</b> шт · ${money(g.tradableValue)}&nbsp;&nbsp;·&nbsp;&nbsp;Антрейдбл: <b style="color:#ffb36b">${Number(g.untradableCount || 0)}</b> шт</small>
+        <small>К обмену: <b style="color:#7ee0a3">${Number(g.tradableCount || 0)}</b> шт · ${money(g.tradableValue)}&nbsp;&nbsp;·&nbsp;&nbsp;Не к обмену: <b style="color:#ffb36b">${Number(g.untradableCount || 0)}</b> шт</small>
         ${Number(g.unpricedCount || 0) > 0 ? `<div style="font-size:11px;color:#e8c46f;margin-top:2px">Без цены в файле: ${Number(g.unpricedCount || 0)} шт (в сумме не учтены)</div>` : ''}
         ${g.error ? `<div style="font-size:11px;color:#ff8f9c;margin-top:2px">${escapeHtml(g.error)}</div>` : ''}
       </div>
@@ -576,12 +644,12 @@ function renderInventoryModal(a) {
   $('inventoryTotal').textContent = money(t.value);
   const s = $('invSummary');
   if (s) s.innerHTML = hasData ? `
-    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098"><span>Трейдбл предметы</span><b style="color:#7ee0a3">${t.tradableCount} шт · ${money(t.tradableValue)}</b></div>
-    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098"><span>Антрейдбл предметы</span><b style="color:#ffb36b">${t.untradableCount} шт</b></div>` : '';
+    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098"><span>Доступно к обмену</span><b style="color:#7ee0a3">${t.tradableCount} шт · ${money(t.tradableValue)}</b></div>
+    <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#b09098"><span>Недоступно к обмену</span><b style="color:#ffb36b">${t.untradableCount} шт</b></div>` : '';
   const upd = $('inventoryUpdated');
   if (upd) upd.textContent = a.inventoryUpdatedAt
-      ? 'Цены: локальные файлы (data/prices) · обновлено ' + new Date(a.inventoryUpdatedAt).toLocaleString()
-      : 'Цены: локальные файлы Skinport-формата (data/prices) · CS2 / Dota 2 / Rust';
+      ? 'Цены: локальные файлы · обновлено ' + new Date(a.inventoryUpdatedAt).toLocaleString()
+      : 'Цены: локальные файлы · CS2 / Dota 2 / Rust';
 }
 
 function openInventory(id) {
@@ -601,12 +669,12 @@ function refreshInventoryModal() {
     // режим работника: инвентарь закреплённого аккаунта
     const wa = workerAccounts.find(x => String(x.steamId) === String(window._invWorkerSteamId));
     if (!wa) return;
-    if (!wa.steamId || wa.steamId === '0') { toast('У аккаунта нет Steam ID'); return; }
+    if (!wa.steamId || wa.steamId === '0') { toast('У аккаунта нет Steam ID', { type: 'warning' }); return; }
     wFetchInventory(wa.steamId, { force: true, showToast: true });
     return;
   }
   const a = accounts.find(x => x.id === window._invAccountId); if (!a) return;
-  if (!a.steamId || a.steamId === '0') { toast('У аккаунта нет Steam ID'); return; }
+  if (!a.steamId || a.steamId === '0') { toast('У аккаунта нет Steam ID', { type: 'warning' }); return; }
   fetchInventory(a.steamId, { force: true, showToast: true });
 }
 
@@ -636,7 +704,7 @@ function renderTrades() {
   const visibleTrades = trades.filter(t => t && t.status !== 'Заблокирован авто');
   if (clearBtn) clearBtn.disabled = !visibleTrades.length;
   if (!visibleTrades.length) {
-    body.innerHTML = '<tr><td colspan="11" class="empty"><div class="emptyicon">⇄</div><strong>Обменов пока нет</strong>Здесь появится история перекинутых обменов.</td></tr>';
+    body.innerHTML = '<tr><td colspan="11" class="empty"><div class="emptyicon">⇄</div><strong>Обменов нет</strong>Журнал обменов пуст.</td></tr>';
   } else {
     const list = [...visibleTrades].reverse();
     body.innerHTML = list.map((t, i) => {
@@ -667,25 +735,25 @@ function renderTrades() {
 window.addSteamTrade = function(data) {
   if (!data || data.status === 'Заблокирован авто') return;
   const rec = Object.assign({ id: (crypto.randomUUID ? crypto.randomUUID() : 't' + Date.now() + Math.random().toString(36).slice(2)), ts: Date.now() }, data || {});
-  trades.push(rec); persistTrades(); renderTrades();
+  trades.push(rec); persistTrades(); renderTrades(); syncBotUsedStatus();
 };
 
 function removeTrade(id) {
   const t = trades.find(x => x.id === id); if (!t) return;
-  if (!confirm(`Удалить лог трейда ${t.offerId || t.steamId || t.date || ''}?`)) return;
+  if (!confirm(`Удалить запись журнала ${t.offerId || t.steamId || t.date || ''}?`)) return;
   trades = trades.filter(x => x.id !== id);
   if (t.offerId) offerWatch.delete(String(t.offerId));
   persistTrades(); renderTrades();
-  toast('Лог трейда удалён');
+  toast('Запись удалена', { type: 'success' });
 }
 
 function clearTrades() {
   if (!trades.length) return;
-  if (!confirm(`Удалить все логи трейдов (${trades.length})? Действие необратимо.`)) return;
+  if (!confirm(`Очистить журнал обменов (${trades.length} записей)? Действие необратимо.`)) return;
   trades = [];
   stopOfferWatch();
   persistTrades(); renderTrades();
-  toast('Логи трейдов очищены');
+  toast('Журнал обменов очищен', { type: 'success' });
 }
 
 // ── v34: журнал трейдов на бэкенде (вкладка «Трейды» у работника) ──
@@ -733,7 +801,7 @@ async function pushTradesToBackend() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trades: list })
     });
-  } catch (e) { console.warn('[trades/push] failed:', e.message); }
+  } catch (e) {}
 }
 
 async function loadWorkerTrades() {
@@ -746,7 +814,7 @@ async function loadWorkerTrades() {
     workerTrades = data.trades;
     const pageEl = $('tradesPage');
     if (pageEl && pageEl.style.display !== 'none') renderWorkerTrades();
-  } catch (e) { console.warn('[worker/trades] load failed:', e.message); }
+  } catch (e) {}
 }
 
 function renderWorkerTrades() {
@@ -763,7 +831,7 @@ function renderWorkerTrades() {
   const me = String((getWorkerSession() || {}).name || '').trim();
   const list = workerTrades.filter(t => t && t.status !== 'Заблокирован авто');
   if (!list.length) {
-    body.innerHTML = '<tr><td colspan="9" class="empty"><div class="emptyicon">⇄</div><strong>Обменов пока нет</strong>Здесь появятся обмены по закреплённым за вами аккаунтам.</td></tr>';
+    body.innerHTML = '<tr><td colspan="9" class="empty"><div class="emptyicon">⇄</div><strong>Обменов нет</strong>Здесь появятся обмены по закреплённым аккаунтам.</td></tr>';
   } else {
     const shown = [...list].reverse();
     body.innerHTML = shown.map((t, i) => {
@@ -790,9 +858,9 @@ function renderWorkerTrades() {
 }
 
 function getActionSteamId() { return $('actionSteamId').value.trim() || '76561198094436639'; }
-function actionRequestPin() { toast(`Запрос закрепления · ${getActionSteamId()}`); }
-function actionCheckOfferSwap() { toast(`Проверка сессии в подмене офферов · ${getActionSteamId()}`); }
-function actionCheckAuthorizations() { toast(`Проверка в авторизациях · ${getActionSteamId()}`); }
+function actionRequestPin() { toast(`Запрос закрепления · ${getActionSteamId()}`, { type: 'info' }); }
+function actionCheckOfferSwap() { toast(`Проверка сессии в подмене офферов · ${getActionSteamId()}`, { type: 'info' }); }
+function actionCheckAuthorizations() { toast(`Проверка активных авторизаций · ${getActionSteamId()}`, { type: 'info' }); }
 
 // ── Работники (v33: хранятся на бэкенде — логин, пароль, доступ, закрепления) ──
 // Столбец «Обменов» считает обмены аккаунтов, закреплённых за работником.
@@ -826,11 +894,59 @@ function workerContactHtml(w) {
   return escapeHtml(c);
 }
 
+// ── v41: пароль работника — отдельная графа с копированием ──
+const _revealedWorkerPass = new Set();
+function workerPassHtml(w) {
+  const p = String(w.pass || '');
+  if (!p) return '<span style="color:#6b5a70">—</span>';
+  const shown = _revealedWorkerPass.has(w.id);
+  return `<div style="display:flex;gap:6px;align-items:center">
+    <code class="steamid" id="wpass-${w.id}" style="cursor:pointer;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${shown ? 'Скрыть пароль' : 'Показать пароль'}" onclick="toggleWorkerPass('${w.id}')">${shown ? escapeHtml(p) : '••••••'}</code>
+    <button class="iconbtn" title="Скопировать пароль" onclick="copyWorkerPass('${w.id}')">${ICONS.copy}</button>
+  </div>`;
+}
+function toggleWorkerPass(id) {
+  const w = workers.find(x => x.id === id); if (!w || !w.pass) return;
+  const show = !_revealedWorkerPass.has(id);
+  if (show) _revealedWorkerPass.add(id); else _revealedWorkerPass.delete(id);
+  const el = $('wpass-' + id); if (!el) return;
+  el.textContent = show ? String(w.pass) : '••••••';
+  el.title = show ? 'Скрыть пароль' : 'Показать пароль';
+}
+function copyWorkerPass(id) {
+  const w = workers.find(x => x.id === id); if (!w) return;
+  const p = String(w.pass || '');
+  if (!p) { toast('У работника нет пароля', { type: 'warning' }); return; }
+  copyTextToClipboard(p, `Пароль «${w.login || w.name || ''}» скопирован`);
+}
+
+// Копирование в буфер: Clipboard API + фолбэк execCommand (контексты
+// без разрешения на clipboard, например http не на localhost)
+function copyTextToClipboard(value, okMsg) {
+  const done = () => toast(okMsg, { type: 'success' });
+  const fail = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (ok) { done(); return; }
+    } catch (e) {}
+    toast('Не удалось скопировать', { type: 'error' });
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(value).then(done).catch(fail);
+  } else fail();
+}
+
 function renderWorkers() {
   const body = $('workerRows');
   if (!body) return;
   if (!workers.length) {
-    body.innerHTML = '<tr><td colspan="9" class="empty"><div class="emptyicon">❖</div><strong>Работников пока нет</strong>Добавьте первого в форме выше.</td></tr>';
+    body.innerHTML = '<tr><td colspan="10" class="empty"><div class="emptyicon">❖</div><strong>Список работников пуст</strong>Добавьте работника в форме выше.</td></tr>';
   } else {
     body.innerHTML = workers.map((w, i) => {
       const cnt = workerTradesCount(w.name);
@@ -840,13 +956,14 @@ function renderWorkers() {
           ? `<b style="color:#7ee0a3" title="${escapeHtml(pinList)}">${pinned.length}</b>`
           : '<span style="color:#6b5a70">0</span>';
       const accBtn = w.enabled
-          ? `<button class="btn" style="padding:5px 10px;font-size:11px;background:#1d3a2a;color:#9fe8b4" title="Отозвать доступ работника" onclick="toggleWorkerAccess('${w.id}')">✓ Выдан</button>`
+          ? `<button class="btn" style="padding:5px 10px;font-size:11px;background:#1d3a2a;color:#9fe8b4" title="Отозвать доступ работника" onclick="toggleWorkerAccess('${w.id}')">Выдан</button>`
           : `<button class="btn" style="padding:5px 10px;font-size:11px" title="Выдать работнику доступ к панели" onclick="toggleWorkerAccess('${w.id}')">Выдать доступ</button>`;
       return `<tr>
       <td style="color:#858ba3">${i+1}</td>
       <td><strong>${escapeHtml(w.name || '—')}</strong></td>
       <td>${workerContactHtml(w)}</td>
       <td title="Логин для входа в панель">${escapeHtml(w.login || '—')}</td>
+      <td title="Пароль для входа в панель">${workerPassHtml(w)}</td>
       <td>${accBtn}</td>
       <td title="Аккаунтов закреплено за работником${pinList ? ':\n' + escapeHtml(pinList) : ''}">${pinHtml}</td>
       <td title="Обменов по аккаунтам, закреплённым за работником (журнал Trades)">${cnt ? `<b style="color:#7ee0a3">${cnt}</b>` : '<span style="color:#6b5a70">0</span>'}</td>
@@ -870,7 +987,7 @@ async function refreshWorkers() {
       // строится по ним, обновляем и её (если открыта)
       if (isAdmin() && $('tradesPage') && $('tradesPage').style.display !== 'none') renderTrades();
     }
-  } catch (e) { console.warn('[workers] load failed:', e.message); }
+  } catch (e) {}
 }
 
 async function addWorker() {
@@ -878,20 +995,20 @@ async function addWorker() {
   const contact = ($('workerContact').value || '').trim();
   const login = ($('workerLogin').value || '').trim();
   const pass = ($('workerPass').value || '').trim();
-  if (!name) { toast('Укажите ник работника'); return; }
+  if (!name) { toast('Укажите имя работника', { type: 'warning' }); return; }
   try {
     const res = await fetch(`${BACKEND_API}/workers/add`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, contact, login, pass }) });
     const data = await res.json().catch(() => null);
     if (data && data.success) {
       const w = data.worker || {};
-      if (data.generated) toast(`Работник добавлен. Пароль: ${w.pass || ''} (сохраните и выдайте его)`, 8000);
-      else toast('Работник добавлен — выдайте доступ кнопкой в таблице');
+      if (data.generated) toast(`Пароль: ${w.pass || ''} — сохраните и передайте работнику`, { type: 'success', title: 'Работник добавлен', ms: 10000 });
+      else toast('Работник добавлен. Выдайте доступ в таблице', { type: 'success' });
       $('workerName').value = ''; $('workerContact').value = ''; $('workerLogin').value = ''; $('workerPass').value = '';
       await refreshWorkers();
     } else {
-      toast((data && data.error) || 'Не удалось добавить работника');
+      toast((data && data.error) || 'Не удалось добавить работника', { type: 'error' });
     }
-  } catch (e) { toast('Бэкенд недоступен: ' + e.message); }
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
 }
 
 async function workerUpdate(id, patch) {
@@ -900,15 +1017,15 @@ async function workerUpdate(id, patch) {
     const data = await res.json().catch(() => null);
     if (data && data.success) {
       if (patch.pass !== undefined) {
-        if (data.generated) toast(`Новый пароль: ${data.pass || ''} (сохраните и выдайте его)`, 8000);
-        else toast('Пароль обновлён — работнику нужно войти заново');
+        if (data.generated) toast(`Новый пароль: ${data.pass || ''}`, { type: 'success', title: 'Пароль изменён', ms: 10000 });
+        else toast('Пароль обновлён — работнику следует войти заново', { type: 'success' });
       }
-      if (patch.enabled !== undefined) toast(patch.enabled ? 'Доступ выдан' : 'Доступ отозван');
+      if (patch.enabled !== undefined) toast(patch.enabled ? 'Доступ выдан' : 'Доступ отозван', { type: patch.enabled ? 'success' : 'info' });
       await refreshWorkers();
     } else {
-      toast((data && data.error) || 'Не удалось изменить работника');
+      toast((data && data.error) || 'Не удалось изменить работника', { type: 'error' });
     }
-  } catch (e) { toast('Бэкенд недоступен: ' + e.message); }
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
 }
 
 function changeWorkerPass(id) {
@@ -925,13 +1042,13 @@ function toggleWorkerAccess(id) {
 
 async function removeWorker(id) {
   const w = workers.find(x => x.id === id); if (!w) return;
-  if (!confirm(`Удалить работника ${w.name || ''}? Его закрепления снимутся.`)) return;
+  if (!confirm(`Удалить работника «${w.name || ''}»? Закрепления будут сняты.`)) return;
   try {
     const res = await fetch(`${BACKEND_API}/workers/remove`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
     const data = await res.json().catch(() => null);
-    if (data && data.success) { await refreshWorkers(); toast('Работник удалён'); }
-    else toast((data && data.error) || 'Не удалось удалить работника');
-  } catch (e) { toast('Бэкенд недоступен: ' + e.message); }
+    if (data && data.success) { await refreshWorkers(); toast('Работник удалён', { type: 'success' }); }
+    else toast((data && data.error) || 'Не удалось удалить работника', { type: 'error' });
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
 }
 
 // ── Режим работника: «Steam Главная» + «Действия» + «Трейды» (v34) ──
@@ -946,7 +1063,7 @@ async function startWorkerMode() {
   const ok = await loadWorkerPanel();
   if (!isWorkerAuthed()) return; // успели разлогиниться
   if (!ok) { // токен недействителен / доступ отозван
-    toast('Доступ закрыт или сессия недействительна — войдите заново');
+    toast('Сессия завершена — войдите заново', { type: 'error' });
     logout();
     return;
   }
@@ -967,7 +1084,6 @@ async function loadWorkerPanel() {
     mergeWorkerPanel(data);
     return true;
   } catch (e) {
-    console.warn('[worker/panel] failed:', e.message);
     return true;
   }
 }
@@ -1013,7 +1129,7 @@ function renderWorkerHome() {
   const body = $('workerHomeRows');
   if (!body) return;
   if (!workerAccounts.length) {
-    body.innerHTML = '<tr><td colspan="10" class="empty"><div class="emptyicon">◈</div><strong>Аккаунтов пока нет</strong>Закрепите аккаунт во вкладке «Действия».</td></tr>';
+    body.innerHTML = '<tr><td colspan="10" class="empty"><div class="emptyicon">◈</div><strong>Закреплённых аккаунтов нет</strong>Закрепите аккаунт во вкладке «Действия».</td></tr>';
   } else {
     body.innerHTML = workerAccounts.map((a, i) => `<tr>
       <td style="color:#858ba3">${i+1}</td>
@@ -1023,7 +1139,7 @@ function renderWorkerHome() {
       <td title="По наличию сессии (куки) на бэкенде"><span class="status ${a.hasCookies ? 'valid' : 'invalid'}">${a.hasCookies ? '● VALID' : '● NOT VALID'}</span></td>
       <td>${presenceHtml(a)}</td>
       <td class="login-date">${escapeHtml(a.loginDate || '—')}</td>
-      <td><input class="min-dep" type="number" data-sid="${escapeHtml(a.steamId)}" value="${a.minDep || 0}" min="0" placeholder="${workerDefaultMinDep > 0 ? 'по умолч. ' + workerDefaultMinDep : '0'}" title="Мин. число шмоток для переброса. 0 = значение по умолчанию (${workerDefaultMinDep > 0 ? workerDefaultMinDep : 'выкл'}). Применяется сразу при вводе — как у админа." oninput="onWorkerMinDepInput(this,'${a.steamId}')" onchange="updateWorkerMinDep('${a.steamId}',this.value,this)"></td>
+      <td><input class="min-dep" type="number" data-sid="${escapeHtml(a.steamId)}" value="${a.minDep || 0}" min="0" placeholder="${workerDefaultMinDep > 0 ? 'по умолч. ' + workerDefaultMinDep : '0'}" title="Мин. количество предметов для переброса. 0 — значение по умолчанию (${workerDefaultMinDep > 0 ? workerDefaultMinDep : 'выкл'}). Сохраняется автоматически при вводе." oninput="onWorkerMinDepInput(this,'${a.steamId}')" onchange="updateWorkerMinDep('${a.steamId}',this.value,this)"></td>
       <td><input class="note" value="${escapeHtml(a.note || '')}" placeholder="Добавить заметку..." onchange="updateWorkerNote('${a.steamId}',this.value)"></td>
       <td><div class="actions"><button class="iconbtn" title="Копировать Steam ID" onclick="wCopySteamId('${a.steamId}')">${ICONS.copyId}</button><button class="iconbtn" title="Копировать куки" onclick="wCopyCookies('${a.steamId}')">${ICONS.cookie}</button><button class="iconbtn" title="mBrowser" onclick="wOpenMBrowser('${a.steamId}')">${ICONS.planet}</button><button class="iconbtn danger" title="Открепить аккаунт" onclick="workerUnpin('${a.steamId}')">${ICONS.trash}</button></div></td>
     </tr>`).join('');
@@ -1071,18 +1187,15 @@ async function updateWorkerMinDep(sid, value, srcEl) {
     if (data && data.success) {
       _wMinDepLastPush.set(sid, { v: Number(data.minDep) || 0, t: Date.now() });
       a.minDep = Math.max(0, Number(data.minDep) || 0);
-      console.log(`[worker/min-dep] ${data.nick || data.steamId}: бэкенд сохранил мин деп = ${data.minDep}`);
       if (el) { el.classList.remove('md-error'); if (String(el.value).trim() !== '' && Number(el.value) !== a.minDep) el.value = a.minDep; }
       flashMinDep(el, true);
     } else {
-      console.warn('[worker/min-dep] бэкенд не сохранил значение:', (data && data.error) || `HTTP ${res.status}`);
       flashMinDep(el, false);
-      toast('⚠ Мин деп не сохранён: ' + ((data && data.error) || 'ошибка бэкенда'));
+      toast('Мин. депозит не сохранён: ' + ((data && data.error) || 'ошибка сервера'), { type: 'error' });
     }
   } catch (e) {
-    console.warn('[worker/min-dep] push failed:', e.message);
     flashMinDep(el, false);
-    toast('⚠ Мин деп не отправлен (бэкенд недоступен?)');
+    toast('Мин. депозит не сохранён: сервер недоступен', { type: 'error' });
   }
 }
 
@@ -1090,7 +1203,7 @@ function renderWorkerActions() {
   const box = $('workerPinnedList');
   if (!box) return;
   if (!workerAccounts.length) {
-    box.innerHTML = '<div style="font-size:12px;color:#858ba3">Пока ничего не закреплено.</div>';
+    box.innerHTML = '<div style="font-size:12px;color:#858ba3">Нет закреплённых аккаунтов.</div>';
     return;
   }
   box.innerHTML = workerAccounts.map(a => `
@@ -1119,14 +1232,14 @@ function updateWorkerNote(steamId, value) {
 function wCopySteamId(sid) {
   const a = workerAccounts.find(x => String(x.steamId) === String(sid));
   if (!a) return;
-  navigator.clipboard?.writeText(a.steamId).then(() => toast('Steam ID скопирован')).catch(() => toast('Не удалось скопировать'));
+  navigator.clipboard?.writeText(a.steamId).then(() => toast('Steam ID скопирован', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' }));
 }
 
 function wCopyCookies(sid) {
   const a = workerAccounts.find(x => String(x.steamId) === String(sid));
-  if (!a || !a.cookies) { toast('Куки не найдены'); return; }
+  if (!a || !a.cookies) { toast('Куки не найдены', { type: 'warning' }); return; }
   const text = typeof a.cookies === 'string' ? a.cookies : JSON.stringify(a.cookies, null, 2);
-  navigator.clipboard?.writeText(text).then(() => toast('Куки скопированы')).catch(() => toast('Не удалось скопировать'));
+  navigator.clipboard?.writeText(text).then(() => toast('Куки скопированы', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' }));
 }
 
 function wOpenInventory(sid) {
@@ -1145,11 +1258,11 @@ function wOpenInventory(sid) {
 async function wFetchInventory(steamid, opts = {}) {
   if (!steamid || steamid === '0' || invLoading.has(steamid)) return null;
   invLoading.add(steamid);
-  if (opts.showToast) toast('Парсинг инвентаря (Steam + файлы цен): CS2, Dota 2, Rust...');
+  if (opts.showToast) toast('Загрузка инвентаря: CS2, Dota 2, Rust', { type: 'info' });
   try {
     const res = await fetch(`${BACKEND_API}/inventory`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamid, force: !!opts.force }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) { if (opts.showToast) toast('Ошибка инвентаря: ' + (data.error || `HTTP ${res.status}`)); return null; }
+    if (!data.success) { if (opts.showToast) toast('Инвентарь не загружен: ' + (data.error || `HTTP ${res.status}`), { type: 'error' }); return null; }
     const acc = workerAccounts.find(x => String(x.steamId) === String(steamid));
     if (acc) {
       acc.inventory = data.games || [];
@@ -1159,30 +1272,30 @@ async function wFetchInventory(steamid, opts = {}) {
       if (!typing) renderWorkerHome();
       if (window._invWorkerSteamId === String(steamid)) renderInventoryModal(acc);
     }
-    if (opts.showToast) toast(`Инвентарь: ${money(data.total.value)} · трейдбл ${money(data.total.tradableValue)}`);
+    if (opts.showToast) toast(`Инвентарь: ${money(data.total.value)} · к обмену ${money(data.total.tradableValue)}`, { type: 'success' });
     return data;
-  } catch (e) { if (opts.showToast) toast('Ошибка сети: ' + e.message); return null; }
+  } catch (e) { if (opts.showToast) toast('Сервер недоступен', { type: 'error' }); return null; }
   finally { invLoading.delete(steamid); }
 }
 
 async function workerRequestPin() {
   const s = getWorkerSession(); if (!s) return;
   const sid = ($('workerActionSteamId').value || '').trim();
-  if (!sid) { toast('Введите SteamID'); return; }
+  if (!sid) { toast('Укажите SteamID', { type: 'warning' }); return; }
   try {
     const res = await fetch(`${BACKEND_API}/worker/pin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: sid }) });
     const data = await res.json().catch(() => null);
     if (data && data.success) {
-      toast(data.already ? 'Аккаунт уже закреплён за вами' : 'Аккаунт закреплён за вами');
+      toast(data.already ? 'Аккаунт уже закреплён за вами' : 'Аккаунт закреплён за вами', { type: data.already ? 'info' : 'success' });
       $('workerActionSteamId').value = '';
       await loadWorkerPanel();
     } else if (res.status === 401 || res.status === 403) {
-      toast((data && data.error) || 'Сессия недействительна — войдите заново');
+      toast((data && data.error) || 'Сессия недействительна — войдите заново', { type: 'error' });
       logout();
     } else {
-      toast((data && data.error) || 'Не удалось закрепить аккаунт', 4000);
+      toast((data && data.error) || 'Не удалось закрепить аккаунт', { type: 'error', ms: 4500 });
     }
-  } catch (e) { toast('Ошибка сети: ' + e.message); }
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
 }
 
 async function workerUnpin(sid) {
@@ -1191,10 +1304,10 @@ async function workerUnpin(sid) {
   try {
     const res = await fetch(`${BACKEND_API}/worker/unpin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: String(sid) }) });
     const data = await res.json().catch(() => null);
-    if (data && data.success) { toast('Аккаунт откреплён'); await loadWorkerPanel(); }
-    else if (res.status === 401 || res.status === 403) { toast((data && data.error) || 'Сессия недействительна'); logout(); }
-    else toast((data && data.error) || 'Не удалось открепить аккаунт');
-  } catch (e) { toast('Ошибка сети: ' + e.message); }
+    if (data && data.success) { toast('Аккаунт откреплён', { type: 'success' }); await loadWorkerPanel(); }
+    else if (res.status === 401 || res.status === 403) { toast((data && data.error) || 'Сессия недействительна', { type: 'error' }); logout(); }
+    else toast((data && data.error) || 'Не удалось открепить аккаунт', { type: 'error' });
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
 }
 
 async function wRefreshOnlineStatuses() {
@@ -1210,7 +1323,7 @@ async function wRefreshOnlineStatuses() {
         const r = await fetch(`${BACKEND_API}/statuses`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamids: ids }) });
         data = await r.json().catch(() => null);
         if (!data || !data.success || !Array.isArray(data.results)) data = null;
-      } catch (e) { console.warn(`[worker-statuses] attempt ${attempt + 1} failed:`, e); }
+      } catch (e) {}
     }
     if (!data) return;
     let changed = false;
@@ -1236,7 +1349,7 @@ function startWorkerLoops() {
     if (!isWorkerAuthed()) return;
     const ok = await loadWorkerPanel();
     if (!ok && isWorkerAuthed()) { // доступ отозвали / сессию убили
-      toast('Доступ закрыт или сессия недействительна — войдите заново');
+      toast('Сессия завершена — войдите заново', { type: 'error' });
       logout();
     }
   }, 10000);
@@ -1262,15 +1375,25 @@ function stopWorkerLoops() {
 function renderBots() {
   const body = $('botRows');
   if (!bots.length) {
-    body.innerHTML = '<tr><td colspan="6" class="empty"><div class="emptyicon">🤖</div><strong>Ботов пока нет</strong>Заполните форму выше.</td></tr>';
+    body.innerHTML = '<tr><td colspan="6" class="empty"><div class="emptyicon">⬡</div><strong>Список ботов пуст</strong>Добавьте бота в форме выше.</td></tr>';
   } else {
     body.innerHTML = bots.map((b, i) => {
       const busy = b.status === 'logging-in';
       const err = b.status === 'error';
-      const statusHtml = busy
-          ? '<span class="status" style="color:#e0b34d">● ЛОГИН…</span>'
-          : err ? `<span class="status invalid" title="${escapeHtml(b.error || '')}">● ОШИБКА</span>`
-              : '<span class="status valid">● READY</span>';
+      const used = b.status === 'used';
+      const prep = b.status === 'preparing';
+      let statusHtml;
+      if (prep) {
+        statusHtml = `<span class="status" style="color:#e0b34d" title="Ник сменён на пустой символ — трейд-бан 2 часа">● ПОДГОТОВКА</span> <span class="steamid" data-prep-timer="${b.id}">${fmtPrepLeft(prepLeft(b))}</span>`;
+      } else if (used) {
+        statusHtml = `<span class="status" style="color:#b48ce8" title="Есть принятый обмен (accepted) — бот отработал и не участвует в перебросах. Кнопка обновления в «Действиях» вернёт его в работу">● ИСПОЛЬЗОВАН</span>`;
+      } else if (busy) {
+        statusHtml = '<span class="status" style="color:#e0b34d">● ЛОГИН…</span>';
+      } else if (err) {
+        statusHtml = `<span class="status invalid" title="${escapeHtml(b.error || '')}">● ОШИБКА</span>`;
+      } else {
+        statusHtml = '<span class="status valid">● READY</span>';
+      }
       const steamidHtml = b.steamId
           ? `<span class="steamid" style="cursor:pointer" title="Клик — скопировать SteamID" onclick="copyBotSteamId('${b.id}')">${escapeHtml(b.steamId)}</span>`
           : (busy ? '—' : '<span style="color:#6b5a70">ожидание</span>');
@@ -1288,7 +1411,7 @@ function renderBots() {
       <td>${steamidHtml}</td>
       <td>${statusHtml}</td>
       <td>${tradeHtml}</td>
-      <td><div class="actions"><button class="iconbtn danger" title="Удалить" onclick="removeBot('${b.id}')">${ICONS.trash}</button></div></td>
+      <td><div class="actions">${(used || prep) ? `<button class="iconbtn" title="${prep ? 'Отменить подготовку — вернуть бота в работу (READY)' : 'Вернуть бота в работу (READY)'}" onclick="resetBotToReady('${b.id}')">${ICONS.refresh}</button>` : ''}<button class="iconbtn" title="Выгрузка бота — скачать ZIP: maFile + логин и пароль" onclick="exportBot('${b.id}')">${ICONS.download}</button><button class="iconbtn danger" title="Удалить" onclick="removeBot('${b.id}')">${ICONS.trash}</button></div></td>
     </tr>`;
     }).join('');
   }
@@ -1297,9 +1420,9 @@ function renderBots() {
 
 async function addBot() {
   const login = $('botLogin').value.trim(); const pass = $('botPass').value; const file = $('botMaFile').files[0];
-  if (!login || !pass) { toast('Логин и пароль обязательны'); return; }
+  if (!login || !pass) { toast('Укажите логин и пароль', { type: 'warning' }); return; }
   let maFileContent = null;
-  if (file) { try { maFileContent = await file.text(); } catch { toast('Не удалось прочитать maFile'); return; } }
+  if (file) { try { maFileContent = await file.text(); } catch { toast('Не удалось прочитать maFile', { type: 'error' }); return; } }
   const bot = { id: crypto.randomUUID(), login, password: pass, maFile: maFileContent, steamId: null, tradeUrl: null, status: 'logging-in', error: null, added: Date.now() };
   bots.push(bot); persistBots(); renderBots();
   $('botLogin').value = ''; $('botPass').value = ''; $('botMaFile').value = '';
@@ -1307,7 +1430,7 @@ async function addBot() {
   try {
     const res = await fetch(`${BACKEND_API}/bot-login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ login, password: pass, maFile: maFileContent }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) { bot.status = 'error'; bot.error = data.error || `HTTP ${res.status}`; toast(`Бот не залогинился: ${bot.error}`); }
+    if (!data.success) { bot.status = 'error'; bot.error = data.error || `HTTP ${res.status}`; toast(`Не удалось выполнить вход: ${bot.error}`, { type: 'error' }); }
     else {
       bot.status = 'ready';
       bot.steamId = data.steamid || null;
@@ -1315,34 +1438,213 @@ async function addBot() {
       bot.nick = data.nick || '';
       bot.avatar = data.avatar || '';
       bot.sharedSecret = maFileContent ? (JSON.parse(maFileContent).shared_secret || null) : null;
-      toast(`Бот ${login} залогинен${bot.steamId ? ` (${bot.steamId})` : ''}`);
+      toast(`Бот «${login}» вошёл в Steam${bot.steamId ? ` (${bot.steamId})` : ''}`, { type: 'success' });
       if (bot.steamId && bot.cookies) getBotTradeLink(bot.id, { silent: true });
     }
-  } catch (e) { bot.status = 'error'; bot.error = String(e); toast(`Бэкенд недоступен: ${e}`); }
+  } catch (e) { bot.status = 'error'; bot.error = String(e); toast('Сервер недоступен', { type: 'error' }); }
   persistBots(); renderBots();
 }
 
 async function getBotTradeLink(id, opts = {}) {
   const b = bots.find(x => x.id === id); if (!b) return;
-  if (!b.steamId || !b.cookies) { toast('Сначала дождитесь логина бота (SteamID появится в таблице)'); return; }
+  if (!b.steamId || !b.cookies) { toast('Дождитесь входа бота — SteamID появится в таблице', { type: 'warning' }); return; }
   try {
     const res = await fetch(`${BACKEND_API}/trade-link`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookies: b.cookies, steamid: b.steamId }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) { if (!opts.silent) toast(`Не вышло: ${data.error || `HTTP ${res.status}`}`); return; }
+    if (!data.success) { if (!opts.silent) toast(`Не удалось получить трейд-ссылку: ${data.error || `HTTP ${res.status}`}`, { type: 'error' }); return; }
     b.tradeUrl = data.trade_url;
     persistBots(); renderBots();
-    if (!opts.silent) toast('Трейд-ссылка получена');
-  } catch (e) { if (!opts.silent) toast(`Бэкенд недоступен: ${e}`); }
+    if (!opts.silent) toast('Трейд-ссылка получена', { type: 'success' });
+  } catch (e) { if (!opts.silent) toast('Сервер недоступен', { type: 'error' }); }
+}
+
+// ── v43: выгрузка бота — ZIP-архив (maFile + логин и пароль) ──
+// Кнопка в столбце «Действия» таблицы ботов. Логин, пароль и maFile
+// берутся из карточки бота (localStorage), архив собирает бэкенд
+// (POST /bot/export) — скачивается как bot_<логин>.zip.
+async function exportBot(id) {
+  const b = bots.find(x => x.id === id); if (!b) return;
+  if (!b.login || !b.password) { toast('У бота нет сохранённых логина и пароля', { type: 'warning' }); return; }
+  if (!b.maFile) toast('У бота нет maFile — в архиве будет только файл с логином и паролем', { type: 'warning', ms: 6000 });
+  try {
+    const res = await fetch(`${BACKEND_API}/bot/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: b.login, password: b.password, maFile: b.maFile || null, steamId: b.steamId || null })
+    });
+    if (!res.ok) {
+      let err = `HTTP ${res.status}`;
+      try { const j = await res.json(); if (j && j.error) err = j.error; } catch {}
+      toast(`Не удалось выгрузить бота: ${err}`, { type: 'error' });
+      return;
+    }
+    const blob = await res.blob();
+    if (!blob || !blob.size) { toast('Пустой архив — выгрузка не удалась', { type: 'error' }); return; }
+    const safeName = (b.login || 'bot').replace(/[^\w.-]+/g, '_') || 'bot';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `bot_${safeName}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast(`Архив бота «${b.login}» скачан${b.maFile ? '' : ' (без maFile — его не было)'}`, { type: 'success', ms: 6000 });
+  } catch (e) { toast('Сервер недоступен — архив не выгружен', { type: 'error' }); }
 }
 
 function copyBotTradeUrl(id) {
-  const b = bots.find(x => x.id === id); if (!b || !b.tradeUrl) { toast('Ссылка ещё не получена'); return; }
-  navigator.clipboard?.writeText(b.tradeUrl).then(() => toast('Трейд-ссылка скопирована')).catch(() => toast('Не удалось скопировать'));
+  const b = bots.find(x => x.id === id); if (!b || !b.tradeUrl) { toast('Трейд-ссылка ещё не получена', { type: 'warning' }); return; }
+  navigator.clipboard?.writeText(b.tradeUrl).then(() => toast('Трейд-ссылка скопирована', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' }));
 }
 
 function copyBotSteamId(id) {
-  const b = bots.find(x => x.id === id); if (!b || !b.steamId) { toast('SteamID ещё нет'); return; }
-  navigator.clipboard?.writeText(b.steamId).then(() => toast('SteamID скопирован')).catch(() => toast('Не удалось скопировать'));
+  const b = bots.find(x => x.id === id); if (!b || !b.steamId) { toast('SteamID ещё не получен', { type: 'warning' }); return; }
+  navigator.clipboard?.writeText(b.steamId).then(() => toast('SteamID скопирован', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' }));
+}
+
+// ── v41: статусы ботов — «использован» и «подготовка» ──
+// Бот с принятым обменом (ACCEPTED/Завершён) помечается как использованный:
+// в конфиг монитора (переброс офферов) уходят только READY-боты, поэтому
+// «использованный» бот автоматически выпадает из ротации. Вернуть его в
+// работу можно кнопкой в столбце «Действия».
+// Символ ника при подготовке: U+E0073 — невидимый тег-символ, Steam его
+// принимает и не показывает «< blank >» (U+3164 Steam сейчас обнуляет).
+// Поле «Ник» рядом с кнопкой позволяет поставить любой символ — он
+// сохраняется в localStorage.
+const PREPARE_NICK_DEFAULT = '\u{E0073}';
+const PREPARE_NICK_KEY = 'scp_prepare_nick_v1';
+function getPrepareNick() {
+  const v = ($('prepareNickInput') && $('prepareNickInput').value) || '';
+  return String(v).slice(0, 32) || PREPARE_NICK_DEFAULT;
+}
+function initPrepareNickInput() {
+  const el = $('prepareNickInput'); if (!el) return;
+  let saved = localStorage.getItem(PREPARE_NICK_KEY);
+  if (saved === '\u2800') saved = null; // миграция: старый дефолт U+2800 -> U+E0073
+  el.value = saved || PREPARE_NICK_DEFAULT;
+  el.addEventListener('change', () => {
+    el.value = String(el.value).slice(0, 32);
+    if (!el.value) el.value = PREPARE_NICK_DEFAULT;
+    localStorage.setItem(PREPARE_NICK_KEY, el.value);
+  });
+}
+function nickCodes(nick) {
+  return [...String(nick)].map(c => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')).join('+');
+}
+const PREPARE_BAN_MS = 2 * 60 * 60 * 1000; // трейд-бан после смены ника — 2 часа
+
+function tradeAccepted(t) {
+  const st = String((t && t.status) || '').trim();
+  return st.toUpperCase() === 'ACCEPTED' || st === 'Завершён';
+}
+
+function syncBotUsedStatus() {
+  let botsChanged = false, tradesChanged = false;
+  for (const t of trades) {
+    if (!t || !t.botId || t.madeBotUsed || !tradeAccepted(t)) continue;
+    t.madeBotUsed = true; tradesChanged = true;
+    const bot = bots.find(b => b && String(b.id) === String(t.botId));
+    if (bot && bot.status !== 'used' && bot.status !== 'error' && bot.status !== 'logging-in') {
+      bot.status = 'used';
+      delete bot.preparesAt;
+      botsChanged = true;
+    }
+  }
+  if (botsChanged) persistBots();
+  if (tradesChanged) persistTrades();
+  if (botsChanged) renderBots();
+  return botsChanged;
+}
+
+function resetBotToReady(id) {
+  const b = bots.find(x => x.id === id); if (!b) return;
+  if (b.status === 'preparing' && b.preparesAt && Date.now() < b.preparesAt
+      && !confirm('Отменить подготовку? Трейд-бан после смены ника может ещё действовать.')) return;
+  b.status = 'ready';
+  delete b.preparesAt;
+  persistBots(); renderBots();
+  toast(`Бот «${b.login}» снова в работе (READY)`, { type: 'success', title: 'Статус изменён' });
+}
+
+function prepLeft(b) { return Math.max(0, (Number(b && b.preparesAt) || 0) - Date.now()); }
+function fmtPrepLeft(ms) {
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
+// Трейд-бан после смены ника истёк — бот снова READY.
+// announce=true — панель была открыта (уведомляем); false — догоняем молча.
+function finalizeExpiredPreparing(announce) {
+  const now = Date.now();
+  const done = [];
+  for (const b of bots) {
+    if (b && b.status === 'preparing' && (!b.preparesAt || now >= b.preparesAt)) {
+      b.status = 'ready'; delete b.preparesAt; done.push(b.login || '—');
+    }
+  }
+  if (done.length) {
+    persistBots();
+    if (announce) toast(`Трейд-бан истёк — снова в работе: ${done.join(', ')}`, { type: 'success', title: 'Подготовка завершена' });
+  }
+  return done.length > 0;
+}
+
+// Секундный тик: завершает истёкшую подготовку и обновляет отсчёт в таблице
+function preparingTick() {
+  if (finalizeExpiredPreparing(true)) { renderBots(); return; }
+  const now = Date.now();
+  document.querySelectorAll('[data-prep-timer]').forEach(el => {
+    const b = bots.find(x => x && x.id === el.getAttribute('data-prep-timer'));
+    if (b) el.textContent = fmtPrepLeft(Math.max(0, (Number(b.preparesAt) || now) - now));
+  });
+}
+
+// «Подготовить ботов»: рабочим (READY, вошедшим) ботам ставится ник из поля
+// «Ник» (по умолчанию невидимый U+2800), после чего 2 часа действует
+// трейд-бан — бот в статусе «Подготовка»
+async function prepareBots() {
+  const btn = $('prepareBotsBtn');
+  const nick = getPrepareNick();
+  const targets = bots.filter(b => b && b.status === 'ready' && b.steamId && b.cookies);
+  if (!targets.length) {
+    toast('Нет ботов для подготовки: нужны вошедшие боты со статусом READY', { type: 'warning' });
+    return;
+  }
+  if (!confirm(`Подготовить ботов: ${targets.length}. Сменить им ник на пустой символ (${nickCodes(nick)}) и выждать трейд-бан (2 часа)?`)) return;
+  if (btn) { btn.disabled = true; }
+  let ok = 0;
+  const failed = [];
+  for (let i = 0; i < targets.length; i++) {
+    const b = targets[i];
+    if (btn) btn.textContent = `Подготовка… ${i + 1}/${targets.length}`;
+    try {
+      const res = await fetch(`${BACKEND_API}/update-profile`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cookies: b.cookies, nickname: nick })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!data.success || data.verified === false) {
+        const why = data.error
+            || (data.nick === '' || data.nick === '< blank >'
+                ? 'Steam отклонил символ и поставил «< blank >» — попробуйте другой в поле «Ник»'
+                : (data.nick ? `Steam сохранил «${data.nick}» вместо пустого символа` : 'Steam не подтвердил смену ника'));
+        failed.push(`${b.login}: ${why}`);
+        continue;
+      }
+      b.status = 'preparing';
+      b.preparesAt = Date.now() + PREPARE_BAN_MS;
+      b.nick = nick;
+      ok++;
+    } catch (e) {
+      failed.push(`${b.login}: сервер недоступен`);
+    }
+  }
+  persistBots(); renderBots();
+  if (btn) { btn.disabled = false; btn.textContent = 'Подготовить ботов'; }
+  if (ok) toast(`Ник сменён (${nickCodes(nick)}) — трейд-бан 2 часа. Ботов: ${ok}`, { type: 'success', title: 'Подготовка запущена' });
+  failed.forEach(msg => toast(`Не подготовлен: ${msg}`, { type: 'error' }));
 }
 
 function updateMaFileLabel(file) {
@@ -1355,9 +1657,9 @@ document.addEventListener('DOMContentLoaded', () => {
   if (fi) fi.addEventListener('change', () => updateMaFileLabel(fi.files[0] || null));
 });
 
-function removeBot(id) { if (!confirm('Удалить бота?')) return; bots = bots.filter(b => b.id !== id); persistBots(); renderBots(); toast('Бот удалён'); }
+function removeBot(id) { const b = bots.find(x => x.id === id); if (!b || !confirm(`Удалить бота «${b.login}»?`)) return; bots = bots.filter(x => x.id !== id); persistBots(); renderBots(); toast('Бот удалён', { type: 'success' }); }
 
-function copyTradeLink() { const v = $('tradeLinkValue').value; navigator.clipboard?.writeText(v).then(() => toast('Скопировано')).catch(() => toast('Не удалось скопировать')); }
+function copyTradeLink() { const v = $('tradeLinkValue').value; navigator.clipboard?.writeText(v).then(() => toast('Скопировано', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' })); }
 
 window.addSteamAccount = function(data) {
   if (!data || !data.steamId) throw new Error('steamId is required');
@@ -1369,9 +1671,9 @@ window.addSteamAccount = function(data) {
 };
 
 function copyCookies(id) {
-  const a = accounts.find(x => x.id === id); if (!a || !a.cookies) { toast('Куки не найдены'); return; }
+  const a = accounts.find(x => x.id === id); if (!a || !a.cookies) { toast('Куки не найдены', { type: 'warning' }); return; }
   const text = typeof a.cookies === 'string' ? a.cookies : JSON.stringify(a.cookies, null, 2);
-  navigator.clipboard?.writeText(text).then(() => toast('Куки скопированы')).catch(() => toast('Не удалось скопировать'));
+  navigator.clipboard?.writeText(text).then(() => toast('Куки скопированы', { type: 'success' })).catch(() => toast('Не удалось скопировать', { type: 'error' }));
 }
 
 async function refreshSession(id, btn) {
@@ -1392,31 +1694,30 @@ async function refreshSession(id, btn) {
         if (cand.avatar) a.avatar = cand.avatar;
         if (cand.time) a.loginDate = cand.time;
         updated = true;
-        console.log(`[refresh] ${a.steamId}: подставлены свежие куки из лога (${cand.time || 'время неизвестно'})`);
       }
-    } catch (e) { console.warn('[refresh] /creds failed:', e.message); }
+    } catch (e) {}
 
     // 2) проверить сессию в Steam
     const cookies = tmAccountCookies(a);
-    if (!cookies) { a.valid = 'invalid'; persistAccounts(); render(); toast('Куки не найдены — нужен повторный QR-логин'); return; }
+    if (!cookies) { a.valid = 'invalid'; persistAccounts(); render(); toast('Куки не найдены — требуется повторный вход', { type: 'warning' }); return; }
     const res = await fetch(`${BACKEND_API}/check-session`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies }) });
     const data = await res.json().catch(() => ({}));
-    if (!data.success) { toast('Ошибка проверки: ' + (data.error || `HTTP ${res.status}`)); return; }
+    if (!data.success) { toast('Проверка не выполнена: ' + (data.error || `HTTP ${res.status}`), { type: 'error' }); return; }
     if (data.valid) {
       a.valid = 'valid';
       if (data.nick && a.nick !== data.nick) a.nick = data.nick;
-      toast(`Сессия валидна${updated ? ' · куки обновлены' : ''} · ${a.nick || a.steamId}`);
+      toast(`Сессия действительна${updated ? ' · куки обновлены' : ''} · ${a.nick || a.steamId}`, { type: 'success' });
       fetchAccountTradeUrl(a, { force: true, silent: true });
       if (typeof stopTradeMonitor === 'function') stopTradeMonitor(a.id);
       if (typeof startTradeMonitor === 'function') startTradeMonitor(a);
     } else {
       a.valid = 'invalid';
-      toast('Сессия протухла — нужен повторный QR-логин');
+      toast('Сессия недействительна — требуется повторный вход', { type: 'error' });
       if (typeof stopTradeMonitor === 'function') stopTradeMonitor(a.id);
     }
     persistAccounts(); render();
   } catch (e) {
-    toast('Ошибка сети: ' + e.message);
+    toast('Сервер недоступен', { type: 'error' });
   } finally {
     if (btn) { btn.classList.remove('spin'); btn.disabled = false; }
   }
@@ -1443,14 +1744,11 @@ async function fetchAccountTradeUrl(acc, opts = {}) {
       acc.tradeUrl = data.trade_url;
       acc.tradeUrlUpdatedAt = Date.now();
       persistAccounts();
-      if (opts.showToast) toast(`Трейд-ссылка получена: ${acc.nick || acc.steamId}`);
-      console.log(`[trade-url] ${acc.nick || acc.steamId}: ${acc.tradeUrl}`);
+      if (opts.showToast) toast(`Трейд-ссылка получена: ${acc.nick || acc.steamId}`, { type: 'success' });
       return acc.tradeUrl;
     }
-    if (!opts.silent) console.warn(`[trade-url] ${acc.steamId}:`, data.error || 'no trade_url');
     return null;
   } catch (e) {
-    if (!opts.silent) console.warn(`[trade-url] ${acc.steamId} network:`, e.message);
     return null;
   } finally { tradeUrlInflight.delete(acc.steamId); }
 }
@@ -1502,7 +1800,7 @@ async function mbLoadProfileInfo(a) {
   try {
     const res = await fetch(`${BACKEND_API}/profile-info`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies }) });
     const data = await res.json();
-    if (!data.success) { console.warn('[mBrowser] /profile-info:', data.error || 'no data'); return; }
+    if (!data.success) return;
     if ($('mbNick') && $('mbNick').value === (a.nick || '')) $('mbNick').value = data.nick ?? a.nick ?? '';
     if ($('mbBio') && $('mbBio').value === (a.bio || '')) $('mbBio').value = data.summary ?? a.bio ?? '';
     window._mbOriginal = { nick: data.nick ?? a.nick ?? '', bio: data.summary ?? a.bio ?? '', avatar: a.avatar || '' };
@@ -1511,14 +1809,14 @@ async function mbLoadProfileInfo(a) {
       window._mbPrivacyOriginal = { profile: data.privacy.profile, gameDetails: data.privacy.gameDetails, inventory: data.privacy.inventory, comments: data.comments };
       mbApplyPrivacyUI(window._mbPrivacyOriginal);
     }
-  } catch (e) { console.warn('[mBrowser] /profile-info failed:', e); }
+  } catch (e) {}
 }
 
 async function mbSteamAction(action, inputId, btn) {
-  const acc = mbAccount(); if (!acc) { toast('Аккаунт не выбран'); return; }
+  const acc = mbAccount(); if (!acc) { toast('Аккаунт не выбран', { type: 'warning' }); return; }
   const input = $(inputId); const target = ((input && input.value) || '').trim();
-  if (!/^\d{17}$/.test(target)) { toast('Введите корректный SteamID64 (17 цифр)'); return; }
-  const cookies = mbCookies(acc); if (!cookies) { toast('Куки не найдены — войдите в аккаунт через Steam заново'); return; }
+  if (!/^\d{17}$/.test(target)) { toast('Укажите корректный SteamID64 (17 цифр)', { type: 'warning' }); return; }
+  const cookies = mbCookies(acc); if (!cookies) { toast('Куки не найдены — требуется повторный вход в Steam', { type: 'warning' }); return; }
   let restore = null;
   if (btn) { restore = [btn.disabled, btn.textContent, btn.style.opacity]; btn.disabled = true; btn.style.opacity = '.6'; btn.textContent = '…'; }
   try {
@@ -1527,9 +1825,9 @@ async function mbSteamAction(action, inputId, btn) {
     if (data.success) {
       let msg = MB_ACTION_OK[action] || 'Готово';
       if (data.waited_for_confirmation) msg += ' (ожидает подтверждения)';
-      toast(msg); if (input) input.value = '';
-    } else { toast('Ошибка: ' + (data.error || `HTTP ${res.status}`)); }
-  } catch (e) { toast('Ошибка сети: ' + e.message); }
+      toast(msg, { type: 'success' }); if (input) input.value = '';
+    } else { toast('Не выполнено: ' + (data.error || `HTTP ${res.status}`), { type: 'error' }); }
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
   finally { if (btn && restore) { btn.disabled = restore[0]; btn.textContent = restore[1]; btn.style.opacity = restore[2]; } }
 }
 
@@ -1577,18 +1875,18 @@ async function saveMBrowser() {
     if (newNick !== orig.nick) prof.nickname = newNick;
     if (newBio !== orig.bio) prof.summary = newBio;
     if (cookies && (prof.nickname !== undefined || prof.summary !== undefined)) {
-      toast('Сохранение профиля в Steam...');
+      toast('Сохранение профиля…', { type: 'info' });
       const res = await fetch(`${BACKEND_API}/update-profile`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(prof) });
       const data = await res.json().catch(() => ({}));
-      if (!data.success) { toast('Ошибка профиля: ' + (data.error || `HTTP ${res.status}`)); return; }
-      if (data.verified === false) { toast('Steam ответил успехом, но значение не сохранилось — проверьте профиль вручную'); return; }
+      if (!data.success) { toast('Профиль не обновлён: ' + (data.error || `HTTP ${res.status}`), { type: 'error' }); return; }
+      if (data.verified === false) { toast('Steam подтвердил сохранение, но значение не изменилось — проверьте профиль вручную', { type: 'warning' }); return; }
     }
     let avatarUploaded = false;
     if (cookies && newAvatar && newAvatar !== orig.avatar) {
-      toast('Загрузка аватара в Steam...');
+      toast('Загрузка аватара…', { type: 'info' });
       const res = await fetch(`${BACKEND_API}/update-avatar`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies, avatarUrl: newAvatar }) });
       const data = await res.json().catch(() => ({}));
-      if (!data.success) { toast('Ошибка аватара: ' + (data.error || `HTTP ${res.status}`)); return; }
+      if (!data.success) { toast('Аватар не обновлён: ' + (data.error || `HTTP ${res.status}`), { type: 'error' }); return; }
       a.avatar = data.avatar || newAvatar;
       avatarUploaded = true;
     }
@@ -1596,10 +1894,10 @@ async function saveMBrowser() {
       const cur = mbReadPrivacySteam(); const base = window._mbPrivacyOriginal;
       const changed = !base || ['profile', 'gameDetails', 'inventory', 'comments'].some(k => base[k] !== cur[k]);
       if (changed) {
-        toast('Сохранение приватности...');
+        toast('Сохранение настроек приватности…', { type: 'info' });
         const res = await fetch(`${BACKEND_API}/update-privacy`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ cookies, settings: cur }) });
         const data = await res.json().catch(() => ({}));
-        if (!data.success) { toast('Ошибка приватности: ' + (data.error || `HTTP ${res.status}`)); return; }
+        if (!data.success) { toast('Настройки приватности не сохранены: ' + (data.error || `HTTP ${res.status}`), { type: 'error' }); return; }
         window._mbPrivacyOriginal = cur; window._mbPrivacyTouched = false;
       }
     }
@@ -1612,17 +1910,14 @@ async function saveMBrowser() {
       renderWorkerHome();
       const s = getWorkerSession();
       if (s && s.token) {
-        fetch(`${BACKEND_API}/worker/profile`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: a.steamId, nick: newNick, avatar: a.avatar || '' }) })
-            .then(r => r.json().catch(() => null))
-            .then(d => { if (d && d.success) console.log('[mBrowser] ник/аватар обновлены в реестре бэкенда'); else console.warn('[mBrowser] реестр не обновлён:', (d && d.error) || 'нет ответа'); })
-            .catch(e => console.warn('[mBrowser] /worker/profile failed:', e.message));
+        fetch(`${BACKEND_API}/worker/profile`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: s.token, steamId: a.steamId, nick: newNick, avatar: a.avatar || '' }) }).catch(() => {});
       }
     } else {
       persistAccounts(); render();
     }
     closeModal('mbModal');
-    toast(cookies ? 'Профиль обновлён' : 'Сохранено локально: куки не найдены, Steam не обновлён');
-  } catch (e) { toast('Ошибка сети: ' + e.message); }
+    toast(cookies ? 'Профиль обновлён' : 'Сохранено локально — куки не найдены, Steam не обновлён', { type: cookies ? 'success' : 'warning' });
+  } catch (e) { toast('Сервер недоступен', { type: 'error' }); }
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -1630,6 +1925,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('change', e => {
       if (e.target && e.target.type === 'radio' && /^mb(Priv|Game|Inv|Com)$/.test(e.target.name)) window._mbPrivacyTouched = true;
     });
+    initPrepareNickInput(); // v41: поле ника для подготовки ботов
     document.querySelectorAll('.sidebar .nav[data-page]').forEach(b => b.addEventListener('click', () => switchPage(b.dataset.page)));
     document.querySelectorAll('.modalback').forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));
     const loginBtn = $('loginBtn'); if (loginBtn) loginBtn.addEventListener('click', attemptLogin);
@@ -1671,7 +1967,7 @@ document.addEventListener('DOMContentLoaded', () => {
               loginDate: a.time || new Date().toLocaleString(), minDep: 0
             });
             changed = true;
-            toast('Аккаунт ' + (a.nick || a.steamid) + ' добавлен');
+            toast(`Аккаунт «${a.nick || a.steamid}» добавлен`, { type: 'success' });
             fetchInventory(a.steamid, { showToast: true });
             if (typeof kickStatusRefresh === 'function') kickStatusRefresh();
             const justAdded = accounts[0];
@@ -1680,9 +1976,9 @@ document.addEventListener('DOMContentLoaded', () => {
           }
           if (changed) { persistAccounts(); render(); }
         }
-      } catch (e) { console.error('[poll] /completed failed:', e); }
+      } catch (e) {}
     }, 3000);
-  } catch (err) { console.error(err); }
+  } catch (err) {}
 });
 
 let _statusTimer = null;
@@ -1701,7 +1997,7 @@ async function refreshOnlineStatuses() {
         const r = await fetch(`${BACKEND_API}/statuses`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steamids: ids }) });
         data = await r.json().catch(() => null);
         if (!data || !data.success || !Array.isArray(data.results)) data = null;
-      } catch (e) { console.warn(`[statuses] attempt ${attempt + 1} failed:`, e); }
+      } catch (e) {}
     }
     if (!data) return;
     const changed = applyStatusResults(data.results);
@@ -1730,7 +2026,7 @@ function statusLoop() {
     _statusTimer = null;
     if (_statusBusy) return;
     try { await refreshOnlineStatuses(); }
-    catch (e) { console.warn('[statuses] loop tick failed:', e); }
+    catch (e) {}
     finally { _statusTimer = setTimeout(tick, 30000); }
   };
   tick();
@@ -1780,7 +2076,7 @@ function setWatchedOfferStatus(offerId, status, steamState) {
     t.statusAt = new Date().toLocaleString();
     changed = true;
   }
-  if (changed) { persistTrades(); renderTrades(); }
+  if (changed) { persistTrades(); renderTrades(); syncBotUsedStatus(); }
   return t;
 }
 
@@ -1836,9 +2132,9 @@ async function offerWatchTick() {
         const t = setWatchedOfferStatus(oid, label, o.state);
         if (t) {
           toast(label === 'ACCEPTED'
-              ? `Перекид принят — шмотки на боте ${t.column2 || ''}`
-              : `Перекид отменён (offer …${oid.slice(-6)})`);
-          console.log(`[watch] offer ${oid} → ${label}`);
+                  ? `Обмен принят — предметы на боте ${t.column2 || ''}`
+                  : `Обмен отменён (offer …${oid.slice(-6)})`,
+              { type: label === 'ACCEPTED' ? 'success' : 'error' });
           offerWatch.delete(oid);
         }
       }
@@ -1884,16 +2180,14 @@ function applyMonitorEvent(ev, fresh) {
         confirmPending: !!ev.needsConfirm,
         date: ev.date || new Date().toLocaleString()
       });
-      console.log(`[monitor-events] ${ev.accountNick || ev.accountSteamId || ''}: оффер ${ev.offerId} переброшен на ${ev.botLogin || 'бота'} (offer ${offerId})`);
-      if (fresh) toast(`⚠ Переброшено на ${ev.botLogin || 'бота'} (offer ${offerId})`);
+      if (fresh) toast(`Оффер переброшен на ${ev.botLogin || 'бота'} (offer ${offerId})`, { type: 'warning' });
     } else if (fresh) {
       // v31: ниже мин депа оффер пропускается ЦЕЛИКОМ — переброса и
       // блокировки нет (notBlocked приходит из события бэкенда)
       const why = ev.reason === 'min_dep'
           ? `мин деп ${ev.minDep} шт — в оффере ${ev.itemsCount != null ? ev.itemsCount : '?'} шт` + (ev.notBlocked ? ', партнёр не блокирован' : '')
           : String(ev.reason || ev.error || 'причина неизвестна');
-      console.log(`[monitor-events] ${ev.accountNick || ev.accountSteamId || ''}: оффер ${ev.offerId} — пропущен (${why})`);
-      toast(`⚠ Оффер пропущен: ${why}`);
+      toast(`Оффер пропущен: ${why}`, { type: 'warning' });
     }
   } else if (ev.type === 'status') {
     const oid = String(ev.offerId || '');
@@ -1904,10 +2198,11 @@ function applyMonitorEvent(ev, fresh) {
     if (t) offerWatch.delete(oid);
     if (t && fresh) {
       toast(status === 'ACCEPTED'
-          ? `Перекид принят — шмотки на боте ${t.column2 || ''}`
-          : status === 'CANCELLED'
-              ? `Перекид отменён (offer …${oid.slice(-6)})`
-              : `Бот подтвердил перекид (offer …${oid.slice(-6)})`);
+              ? `Обмен принят — предметы на боте ${t.column2 || ''}`
+              : status === 'CANCELLED'
+                  ? `Обмен отменён (offer …${oid.slice(-6)})`
+                  : `Бот подтвердил обмен (offer …${oid.slice(-6)})`,
+          { type: status === 'CANCELLED' ? 'error' : 'success' });
     }
   } else if (ev.type === 'mindep') {
     // v30: мин деп изменили (в этой вкладке, в другой или через API) —
@@ -1944,11 +2239,10 @@ async function monitorEventsTick() {
     const freshCutoff = Date.now() - 60000;
     for (const ev of data.events) {
       try { applyMonitorEvent(ev, (Number(ev.ts) || 0) * 1000 >= freshCutoff); }
-      catch (e) { console.warn('[monitor-events] event failed:', e.message); }
+      catch (e) {}
     }
     localStorage.setItem(MONITOR_EVENTS_KEY, String(data.last || after));
   } catch (e) {
-    console.warn('[monitor-events] poll failed:', e.message);
   } finally {
     _eventsBusy = false;
   }
@@ -1968,7 +2262,6 @@ function stopTradeMonitor(id) {
   const mon = tradeMonitors.get(id); if (!mon) return;
   if (mon.timer) clearTimeout(mon.timer);
   tradeMonitors.delete(id); tradeMonitorErrors.delete(id);
-  console.log(`[trades] монитор остановлен: ${id}`);
 }
 
 function syncTradeMonitors() {
@@ -2000,3 +2293,5 @@ logout = function() {
   _origLogout();
 };
 setInterval(() => { if (isAdmin()) { syncTradeMonitors(); syncMinDepAndPush(); } }, 60000);
+// v41: отсчёт подготовки ботов (трейд-бан после смены ника)
+setInterval(() => { if (isAdmin()) preparingTick(); }, 1000);
