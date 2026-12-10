@@ -1191,13 +1191,13 @@ def steam_fetch_inventory(steamid, app_id, cookies=None):
                 # (с куками владельца Steam отдаёт инвентарь и при приватном)
                 return {'ok': False,
                         'error': 'инвентарь скрыт (HTTP 403) — в настройках '
-                                  'приватности Steam стоит "Инвентарь: '
-                                  'только я/друзья", а куки аккаунта '
-                                  'не действуют'}
+                                 'приватности Steam стоит "Инвентарь: '
+                                 'только я/друзья", а куки аккаунта '
+                                 'не действуют'}
             if r.status_code == 404:
                 return {'ok': False,
                         'error': 'инвентарь не найден (HTTP 404) — профиль '
-                                  'не существует или инвентарь скрыт'}
+                                 'не существует или инвентарь скрыт'}
             if r.status_code != 200:
                 # 5xx и прочее — пробуем ещё раз
                 last_err = f'HTTP {r.status_code}'
@@ -1457,7 +1457,7 @@ def _detailed_items(items_arr, descriptions=None):
         classid = str(it.get('classid') or '')
         instanceid = str(it.get('instanceid') or '')
         name = desc_full.get((classid, instanceid)) \
-            or desc_by_classid.get(classid) or ''
+               or desc_by_classid.get(classid) or ''
         out.append({
             'appid': appid,
             'contextid': str(it.get('contextid') or ''),
@@ -1591,7 +1591,7 @@ def get_tradeoffers(cookie_header, sessionid, steamid):
                 sent = [_tradeoffer_from_raw(o, descriptions)
                         for o in (resp.get('trade_offers_sent') or [])]
                 received = [_tradeoffer_from_raw(o, descriptions)
-                             for o in (resp.get('trade_offers_received') or [])]
+                            for o in (resp.get('trade_offers_received') or [])]
             elif r.status_code == 429:
                 rate_limited = True
                 with tradeoffers_lock:
@@ -1935,7 +1935,7 @@ _WORKER_PASS_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789'
 
 def _gen_worker_password(length=8):
     return ''.join(secrets.choice(_WORKER_PASS_ALPHABET)
-                  for _ in range(length))
+                   for _ in range(length))
 
 
 def _workers_save():
@@ -2014,6 +2014,94 @@ def _worker_by_token(token):
         wt = w.get('token')
         if wt and secrets.compare_digest(str(wt), token):
             return w
+    return None
+
+
+# ── v44: администраторы панели (data/admins.json) ─────────────────────
+# Главный админ (admin/admin, role='main') создаётся при первом старте
+# и не может быть отключён или удалён. Выданные админы (role='admin')
+# входят в ту же панель с теми же правами, но выдавать и отзывать
+# админку может только главный. Отзыв доступа мгновенно убивает сессию
+# на сервере (token=None): при обновлении страницы панель проверяет
+# токен через /admin/me и сразу выходит на экран входа.
+ADMINS_FILE = os.path.join(DATA_DIR, 'admins.json')
+admins_state = {'admins': []}
+admins_lock = threading.Lock()
+
+
+def _admins_save():
+    try:
+        tmp = ADMINS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(admins_state, f, ensure_ascii=False)
+        os.replace(tmp, ADMINS_FILE)
+    except Exception as e:
+        log_err(f'[admins] save failed: {e}')
+
+
+def _admins_load():
+    # при первом старте создаём главного админа admin/admin
+    if not os.path.exists(ADMINS_FILE):
+        with admins_lock:
+            admins_state['admins'] = [{
+                'id': 'a' + secrets.token_hex(8),
+                'name': 'Главный админ',
+                'contact': '',
+                'login': 'admin',
+                'pass': 'admin',
+                'role': 'main',       # главный админ: выдаёт/отзывает админку
+                'enabled': True,
+                'token': None,
+                'added': time.strftime('%d.%m.%Y %H:%M:%S'),
+            }]
+            _admins_save()
+        dbg('[admins] создан главный админ (admin/admin)')
+        return
+    try:
+        with open(ADMINS_FILE, encoding='utf-8') as f:
+            saved = json.load(f)
+        with admins_lock:
+            lst = saved.get('admins') if isinstance(saved, dict) else None
+            if isinstance(lst, list):
+                clean = []
+                for a in lst:
+                    if not isinstance(a, dict) or not str(a.get('login') or '').strip():
+                        continue
+                    a.setdefault('id', 'a' + secrets.token_hex(8))
+                    a.setdefault('name', a['login'])
+                    a.setdefault('contact', '')
+                    a.setdefault('pass', '')
+                    a.setdefault('role', 'admin')
+                    a.setdefault('enabled', False)
+                    a.setdefault('token', None)
+                    a.setdefault('added', '')
+                    clean.append(a)
+                # главный админ должен быть всегда: если файл без него —
+                # добавляем заново (доступ admin/admin)
+                if not any(a.get('role') == 'main' for a in clean):
+                    clean.append({
+                        'id': 'a' + secrets.token_hex(8),
+                        'name': 'Главный админ', 'contact': '',
+                        'login': 'admin', 'pass': 'admin', 'role': 'main',
+                        'enabled': True, 'token': None,
+                        'added': time.strftime('%d.%m.%Y %H:%M:%S'),
+                    })
+                admins_state['admins'] = clean
+        dbg(f'[admins] загружено админов: '
+            f'{len(admins_state["admins"])}')
+    except Exception as e:
+        log_err(f'[admins] load failed: {e}')
+
+
+def _admin_by_token(token):
+    """Найти админа по токену сессии. Вызывать под admins_lock."""
+    token = str(token or '').strip()
+    if not token:
+        return None
+    for a in admins_state['admins']:
+        at = a.get('token')
+        if at and secrets.compare_digest(str(at), token):
+            return a
     return None
 
 
@@ -2216,6 +2304,262 @@ class Handler(BaseHTTPRequestHandler):
             dbg(f'[workers] вход {who}: '
                 f'{"ок" if out.get("success") else out.get("error")}')
             self.reply(200, out)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    # ── v44: администраторы панели — вход, сессия, управление ──────────
+    def handle_admin_login(self, data):
+        try:
+            login = str(data.get('login') or '').strip().lower()
+            password = str(data.get('pass') or '')
+            out = None
+            with admins_lock:
+                admin = next((a for a in admins_state['admins']
+                              if str(a.get('login') or '').lower() == login), None)
+                if not admin or not admin.get('pass') \
+                        or admin['pass'] != password:
+                    out = {'success': False,
+                           'error': 'Неверный логин или пароль'}
+                elif not admin.get('enabled'):
+                    out = {'success': False,
+                           'error': 'Доступ отозван — обратитесь к главному администратору'}
+                else:
+                    # повторный вход не выдаёт новый токен — иначе он
+                    # убьёт сессию первой вкладки (как у работников)
+                    if not admin.get('token'):
+                        admin['token'] = secrets.token_hex(16)
+                        _admins_save()
+                    out = {'success': True, 'name': admin.get('name'),
+                           'login': admin.get('login'),
+                           'role': admin.get('role') or 'admin',
+                           'token': admin['token']}
+            who = login or '?'
+            if out.get('success'):
+                who = f"{out.get('name')} ({out.get('login')}," \
+                      f" {out.get('role')})"
+            dbg(f'[admins] вход {who}: '
+                f'{"ок" if out.get("success") else out.get("error")}')
+            self.reply(200, out)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def _admin_session(self, token):
+        """Токен -> (admin, None) или (None, {'status', 'payload'})."""
+        with admins_lock:
+            admin = _admin_by_token(str(token or ''))
+        if not admin or not admin.get('enabled'):
+            return None, {'status': 401, 'payload': {
+                'success': False,
+                'error': 'Сессия недействительна — войдите заново'}}
+        return admin, None
+
+    def handle_admin_me(self):
+        # проверка сессии: панель вызывает после загрузки (F5) и по таймеру
+        try:
+            qs = urllib.parse.urlparse(self.path).query
+            token = urllib.parse.parse_qs(qs).get('token', [''])[0]
+            admin, err = self._admin_session(token)
+            if err:
+                self.reply(err['status'], err['payload'])
+                return
+            self.reply(200, {'success': True,
+                             'name': admin.get('name'),
+                             'login': admin.get('login'),
+                             'role': admin.get('role') or 'admin'})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_admin_logout(self, data):
+        try:
+            token = str(data.get('token') or '')
+            with admins_lock:
+                admin = _admin_by_token(token)
+                if admin:
+                    admin['token'] = None
+                    _admins_save()
+                    dbg(f'[admins] выход {admin.get("login")}')
+            self.reply(200, {'success': True})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_admins_list(self):
+        # список админов: только главному админу (управление — его право)
+        try:
+            qs = urllib.parse.urlparse(self.path).query
+            token = urllib.parse.parse_qs(qs).get('token', [''])[0]
+            admin, err = self._admin_session(token)
+            if err:
+                self.reply(err['status'], err['payload'])
+                return
+            if admin.get('role') != 'main':
+                self.reply(403, {'success': False,
+                                 'error': 'Управление администраторами '
+                                          'доступно только главному админу'})
+                return
+            with admins_lock:
+                out = [{'id': a.get('id'), 'name': a.get('name'),
+                        'contact': a.get('contact') or '',
+                        'login': a.get('login'), 'pass': a.get('pass'),
+                        'role': a.get('role') or 'admin',
+                        'enabled': bool(a.get('enabled')),
+                        'added': a.get('added')}
+                       for a in admins_state['admins']]
+            self.reply(200, {'success': True, 'admins': out})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_admins_add(self, data):
+        # выдать панель с правами админа — только главный админ
+        try:
+            me, err = self._admin_session(data.get("token"))
+            if err:
+                self.reply(err['status'], err['payload'])
+                return
+            if me.get('role') != 'main':
+                self.reply(403, {'success': False,
+                                 'error': 'Выдавать админку может только '
+                                          'главный администратор'})
+                return
+            name = str(data.get('name') or '').strip()
+            contact = str(data.get('contact') or '').strip()
+            login = str(data.get('login') or '').strip().lower() or name.lower()
+            password = str(data.get('pass') or '').strip()
+            if not name:
+                self.reply(400, {'success': False,
+                                 'error': 'Укажите имя админа'})
+                return
+            with workers_lock:
+                worker_logins = {str(w.get('login') or '').lower()
+                                 for w in workers_state['workers']}
+            generated = False
+            with admins_lock:
+                if any(str(a.get('name') or '').strip().lower() == name.lower()
+                       for a in admins_state['admins']):
+                    self.reply(400, {'success': False,
+                                     'error': 'Админ с таким именем уже есть'})
+                    return
+                if any(str(a.get('login') or '').lower() == login
+                       for a in admins_state['admins']):
+                    self.reply(400, {'success': False,
+                                     'error': f'Логин «{login}» уже занят'})
+                    return
+                if login in worker_logins:
+                    self.reply(400, {'success': False,
+                                     'error': f'Логин «{login}» занят работником'})
+                    return
+                if not password:
+                    password = _gen_worker_password()
+                    generated = True
+                admin = {
+                    'id': 'a' + secrets.token_hex(8),
+                    'name': name,
+                    'contact': contact,
+                    'login': login,
+                    'pass': password,
+                    'role': 'admin',     # выданный админ — без права выдачи админки
+                    'enabled': False,    # доступ выдаётся отдельно
+                    'token': None,
+                    'added': time.strftime('%d.%m.%Y %H:%M:%S'),
+                }
+                admins_state['admins'].append(admin)
+                _admins_save()
+            dbg(f'[admins] главный выдал админку: {name} (логин {login})')
+            self.reply(200, {'success': True, 'generated': generated,
+                             'admin': {'id': admin['id'], 'name': name,
+                                       'login': login, 'pass': password,
+                                       'enabled': False}})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_admins_update(self, data):
+        # отозвать/выдать доступ, сменить пароль — только главный админ.
+        # Сам у себя права забирать нельзя; главного админа трогать нельзя.
+        try:
+            me, err = self._admin_session(data.get("token"))
+            if err:
+                self.reply(err['status'], err['payload'])
+                return
+            if me.get('role') != 'main':
+                self.reply(403, {'success': False,
+                                 'error': 'Менять права админов может только '
+                                          'главный администратор'})
+                return
+            aid = str(data.get('id') or '').strip()
+            new_pass = data.get('pass')
+            enabled = data.get('enabled')
+            generated = False
+            with admins_lock:
+                admin = next((a for a in admins_state['admins']
+                              if str(a.get('id')) == aid), None)
+                if not admin:
+                    self.reply(404, {'success': False,
+                                     'error': 'админ не найден'})
+                    return
+                if str(admin.get('id')) == str(me.get('id')):
+                    self.reply(400, {'success': False,
+                                     'error': 'Нельзя забирать права у себя — '
+                                              'управляйте другими админами'})
+                    return
+                if admin.get('role') == 'main':
+                    self.reply(400, {'success': False,
+                                     'error': 'Главного админа отключить нельзя'})
+                    return
+                if new_pass is not None:
+                    new_pass = str(new_pass).strip()
+                    if not new_pass:
+                        new_pass = _gen_worker_password()
+                        generated = True
+                    admin['pass'] = new_pass
+                    admin['token'] = None  # смена пароля завершает сессии
+                if enabled is not None:
+                    admin['enabled'] = bool(enabled)
+                    if not admin['enabled']:
+                        admin['token'] = None  # отзыв — сессия умирает сразу
+                _admins_save()
+                out = {'success': True, 'id': aid, 'generated': generated,
+                       'enabled': bool(admin.get('enabled'))}
+                if new_pass is not None:
+                    out['pass'] = admin['pass']
+            if out.get('success') and enabled is not None:
+                dbg(f'[admins] {admin.get("login")}: доступ '
+                    f'{"выдан" if enabled else "отозван"} (главным админом)')
+            self.reply(200, out)
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_admins_remove(self, data):
+        # удалить выданного админа — только главный, не себя
+        try:
+            me, err = self._admin_session(data.get("token"))
+            if err:
+                self.reply(err['status'], err['payload'])
+                return
+            if me.get('role') != 'main':
+                self.reply(403, {'success': False,
+                                 'error': 'Удалять админов может только '
+                                          'главный администратор'})
+                return
+            aid = str(data.get('id') or '').strip()
+            with admins_lock:
+                admin = next((a for a in admins_state['admins']
+                              if str(a.get('id')) == aid), None)
+                if not admin:
+                    self.reply(404, {'success': False,
+                                     'error': 'админ не найден'})
+                    return
+                if str(admin.get('id')) == str(me.get('id')):
+                    self.reply(400, {'success': False,
+                                     'error': 'Нельзя удалить свой аккаунт'})
+                    return
+                if admin.get('role') == 'main':
+                    self.reply(400, {'success': False,
+                                     'error': 'Главного админа удалить нельзя'})
+                    return
+                admins_state['admins'] = [a for a in admins_state['admins']
+                                          if str(a.get('id')) != aid]
+                _admins_save()
+            dbg(f'[admins] удалён {admin.get("login")} (главным админом)')
+            self.reply(200, {'success': True})
         except Exception as e:
             self.reply(500, {'success': False, 'error': str(e)})
 
@@ -2637,6 +2981,13 @@ class Handler(BaseHTTPRequestHandler):
         if path_only == '/worker/trades':
             self.handle_worker_trades()
             return
+        # v44: сессия админа и список админов (управление — главный)
+        if path_only == '/admin/me':
+            self.handle_admin_me()
+            return
+        if path_only == '/admins/list':
+            self.handle_admins_list()
+            return
 
         if path_only == '/completed':
             self.reply(200, {'accounts': [last_cred] if last_cred else []})
@@ -2741,6 +3092,17 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_workers_update(data)
         elif path_only == '/workers/remove':
             self.handle_workers_remove(data)
+        # v44: администраторы — вход, выход, управление (только главный)
+        elif path_only == '/admin/login':
+            self.handle_admin_login(data)
+        elif path_only == '/admin/logout':
+            self.handle_admin_logout(data)
+        elif path_only == '/admins/add':
+            self.handle_admins_add(data)
+        elif path_only == '/admins/update':
+            self.handle_admins_update(data)
+        elif path_only == '/admins/remove':
+            self.handle_admins_remove(data)
         elif path_only == '/panel/accounts':
             self.handle_panel_accounts(data)
         else:
@@ -2862,7 +3224,7 @@ class Handler(BaseHTTPRequestHandler):
                 # никто не ждёт 60-секундный цикл.
                 if is_global:
                     _monitor_event('mindep', **{'global': True,
-                                              'minDep': min_dep})
+                                                'minDep': min_dep})
                 else:
                     _monitor_event('mindep', accountId=out.get('accountId'),
                                    steamId=out.get('steamId'),
@@ -3419,8 +3781,8 @@ class Handler(BaseHTTPRequestHandler):
                                              'fail_ts': time.time()}
                 return sid, (state if state is not None else
                              (cached.get('state') if cached else None)), \
-                            (game if state is not None else
-                             (cached.get('game') if cached else None))
+                    (game if state is not None else
+                     (cached.get('game') if cached else None))
             finally:
                 with status_lock:
                     status_inflight.pop(sid, None)
@@ -3933,7 +4295,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # безопасное имя файла из логина (для .maFile, txt и самого архива)
         safe_login = re.sub(r'[^A-Za-z0-9_.-]+', '_', login).strip('._') \
-            or 'bot'
+                     or 'bot'
         # maFile нормализуем: валидный JSON красиво форматируем,
         # иначе кладём как есть
         mafile_text = None
@@ -4130,8 +4492,8 @@ class Handler(BaseHTTPRequestHandler):
             return None
         raw = m.group(1)
         raw = (raw.replace('&quot;', '"')
-                  .replace('&#x27;', "'").replace('&#39;', "'")
-                  .replace('&amp;', '&'))
+               .replace('&#x27;', "'").replace('&#39;', "'")
+               .replace('&amp;', '&'))
         try:
             cfg = json.loads(raw)
         except Exception:
@@ -4323,7 +4685,7 @@ def print_panel_diagnostics():
                 if m:
                     v = int(m.group(1))
                     note = ' -> АКТУАЛЬНАЯ (v22+)' if v >= 22 else \
-                           f' -> УСТАРЕЛА (v{v}), ЗАМЕНИ ФАЙЛЫ В FACEIT\\panel!'
+                        f' -> УСТАРЕЛА (v{v}), ЗАМЕНИ ФАЙЛЫ В FACEIT\\panel!'
                 else:
                     note = ' -> версия не указана (очень старый файл?)'
             except Exception:
@@ -4412,7 +4774,7 @@ def _monitor_load():
                 monitor_state['next_event'] = len(monitor_state['events']) + 1
             try:
                 monitor_state['defaultMinDep'] = max(0,
-                                                    int(saved.get('defaultMinDep') or 0))
+                                                     int(saved.get('defaultMinDep') or 0))
             except (TypeError, ValueError):
                 monitor_state['defaultMinDep'] = 0
         n_acc = len(monitor_state['accounts'])
@@ -4740,6 +5102,10 @@ def monitor_loop():
 if __name__ == '__main__':
     print('SCP backend: http://localhost:8082'
           + ('  ·  отладка: SCP_VERBOSE=1' if not VERBOSE else '  ·  отладка включена'))
+    print('[admins] администраторы панели: вход через /admin/login (admin/admin —')
+    print('[admins] главный). Выдать/отозвать админку может только главный:')
+    print('[admins] карточка «Администраторы» + /admins/*. Отзыв доступа')
+    print('[admins] убивает сессию сразу — панель выходит при обновлении (F5).')
     missing = [f for f in ('index.html', 'app.js', 'style.css')
                if not os.path.exists(os.path.join(PANEL_DIR, f))]
     if missing:
@@ -4754,6 +5120,7 @@ if __name__ == '__main__':
     monitor_tick()
     _monitor_load()
     _workers_load()
+    _admins_load()   # v44: администраторы панели (data/admins.json)
     _panel_accounts_load()
     _trades_load()
     threading.Thread(target=monitor_loop, name='always-on-monitor', daemon=True).start()
