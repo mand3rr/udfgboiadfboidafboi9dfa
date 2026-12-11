@@ -73,19 +73,6 @@ const _wMinDepLastPush = new Map(); // steamId -> { v, t } — защита от
 
 const $ = id => document.getElementById(id);
 
-async function api(path, opts = {}) {
-  const s = getAdminSession() || getWorkerSession();
-  if (!s?.token) { logout(); throw new Error('no session'); }
-  const headers = {
-    'Content-Type': 'application/json',
-    'Authorization': `Bearer ${s.token}`,
-    ...(opts.headers || {})
-  };
-  const res = await fetch(`${BACKEND_API}${path}`, { ...opts, headers });
-  if (res.status === 401) { logout(); throw new Error('unauthorized'); }
-  return res;
-}
-
 // ── Администраторы панели (v44) ─────────────────────────────────────
 // Сессия админа живёт на сервере (токен из /admin/login): sessionStorage
 // хранит её только для восстановления после F5, а панель регулярно
@@ -314,14 +301,9 @@ function loadData() {
 }
 
 function persistAccounts() {
-  const safe = accounts.map(a => ({
-    id: a.id, steamId: a.steamId, nick: a.nick || '', note: a.note || '',
-    minDep: Number(a.minDep || 0), loginDate: a.loginDate || '', valid: a.valid || 'invalid',
-    online: a.online || 'offline', game: a.game || null, balance: Number(a.balance || 0)
-  }));
-  localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(safe));
+  localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts));
   scheduleMonitorConfigPush();
-  schedulePanelAccountsPush();
+  schedulePanelAccountsPush(); // v33: реестр для проверок закрепления работниками
 }
 function persistBots() {
   localStorage.setItem(BOTS_KEY, JSON.stringify(bots));
