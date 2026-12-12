@@ -2950,6 +2950,54 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.reply(404, {'error': f'{fname} not found in {PANEL_DIR}'})
 
+    def handle_trades_accepted(self):
+        """Endpoint для Discord-бота: последние accepted трейды."""
+        secret = self.headers.get('X-Bot-Secret', '')
+        expected = '2IoNBRINW1IMvrQ06pnVocwyNOSGH3PWgnP/Gr2bNqY='
+        if not secrets.compare_digest(secret, expected):
+            self.reply(403, {'success': False, 'error': 'forbidden'})
+            return
+        try:
+            with trades_lock:
+                items = list(trades_journal.get('trades') or [])
+            accepted = [
+                t for t in items
+                if str(t.get('status') or '').upper() in ('ACCEPTED', 'ЗАВЕРШЁН')
+            ]
+            self.reply(200, {'success': True, 'trades': accepted[-20:]})
+        except Exception as e:
+            self.reply(500, {'success': False, 'error': str(e)})
+
+    def handle_trades_test_accepted(self):
+        """Тестовый endpoint: создаёт фейковый ACCEPTED-трейд.
+        GET /trades/test-accepted  с заголовком X-Bot-Secret
+        или ?secret=...
+        После вызова бот подхватит его на следующем опросе."""
+        secret = self.headers.get('X-Bot-Secret', '') or \
+                 urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('secret', [''])[0]
+        expected = '2IoNBRINW1IMvrQ06pnVocwyNOSGH3PWgnP/Gr2bNqY='
+        if not secrets.compare_digest(str(secret), expected):
+            self.reply(403, {'success': False, 'error': 'forbidden'})
+            return
+        test_id = 'test_' + secrets.token_hex(6)
+        test_trade = {
+            'id': test_id,
+            'offerId': test_id,
+            'status': 'ACCEPTED',
+            'accountNick': 'TestAccount',
+            'steamId': '76561198000000000',
+            'itemsCount': 3,
+            'price': '12.50',
+            'game': 'CS2',
+            'date': time.strftime('%d.%m.%Y %H:%M:%S'),
+            'column1': 'admin',
+            'column2': 'testbot',
+        }
+        with trades_lock:
+            trades_journal['trades'].append(test_trade)
+            _trades_save()
+        self.reply(200, {'success': True, 'trade': test_trade})
+
     def do_GET(self):
         path_only = self.path.split('?')[0]
 
@@ -2958,6 +3006,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         elif path_only == '/app.js':
             self.serve_file('app.js', 'application/javascript')
+            return
+        elif path_only == '/trades/accepted':
+            self.handle_trades_accepted()
+            return
+        elif path_only == '/trades/test-accepted':
+            self.handle_trades_test_accepted()
             return
         elif path_only == '/style.css':
             self.serve_file('style.css', 'text/css')
